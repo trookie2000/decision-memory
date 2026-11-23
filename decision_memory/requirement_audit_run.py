@@ -14,6 +14,7 @@ from .requirement_memory import compile_memory
 from .requirement_pipeline import EXTRACT, REVIEW, requirement_result
 from .storage import write_json, write_text
 from .requirements import supplement_hash, supplement_prompt
+from .response_protocol import normalize_response
 
 AUDIT_INSTRUCTIONS = '''
 本轮开启 evidence-v1 证据准入和候选覆盖核查。复用本次复核，不请求其他模型。
@@ -72,6 +73,8 @@ def _markers_in(payload):
     result = set()
     if not isinstance(payload, dict):
         return result
+    if set(payload) == {'response'} and isinstance(payload['response'], dict):
+        payload = payload['response']  # Inspect flags even when the wrapped shape is invalid.
     checks = payload.get('field_checks')
     if isinstance(checks, list):
         for row in checks:
@@ -125,7 +128,7 @@ class AuditRun:
         write_json(self.path / 'state.json', self.state, overwrite=True)
 
     def checked(self, number, name, system, user, validator, *, allow_repair=True, repair_plan=None,
-                retry_with_previous_response=True):
+                retry_with_previous_response=True, response_keys=None):
         original = user
         required_markers = set()
         project = None
@@ -168,6 +171,14 @@ class AuditRun:
             self.persist()
             applied = payload
             try:
+                if response_keys is not None:
+                    payload, normalization = normalize_response(payload, response_keys)
+                    if normalization is not None:
+                        normalized_file = f'{number:02d}-{name}-{attempt}.normalized.json'
+                        write_json(self.path / normalized_file, payload)
+                        step.update(protocol_normalization=normalization, normalized_response_file=normalized_file)
+                        self.persist()
+                applied = payload
                 if project:
                     applied = project(payload)
                     applied_filename = f'{number:02d}-{name}-{attempt}.applied.json'

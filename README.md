@@ -91,6 +91,8 @@ HTTP 错误会显示网关返回的错误码、说明和请求 ID，并屏蔽配
 
 新配置模板开启 `json_mode`，若网关不支持 `response_format=json_object` 则关闭。模板给出 600 秒、32,000 输出 token、1,000,000 输入字符和零 HTTP 重试的建议边界，须适配实际模型限制；输入字符上限不等于模型上下文 token 容量。`temperature` 默认不发送。费用单价可配置为每百万输入和输出 token 的价格，未配置时 `estimated_cost` 为 `null`。缓存优惠、平台积分和失败计费以网关账单为准。
 
+grounded 可兼容精确完整字段集的单层 `response` 对象包装，原回复与规范化证明分别保存，不改知识或引文。已收到的完整复核可显式离线恢复，已发布预测可原样复用；有预算的续跑与独立评分见 [包装兼容与验收恢复](docs/response-envelope-recovery.md)。
+
 ## 提取和比较
 
 处理完整需求，先运行虚构示例的离线检查。提取、校验及数据集用法见 [完整需求提取](docs/requirement-memory.md)。

@@ -29,12 +29,15 @@ from .source_inventory import POLICY as INVENTORY_POLICY
 from .source_inventory import validate_inventory
 from .sources import EARLY_PLAIN_SPEAKERS, MARKDOWN_SPEAKERS, SPEAKER_POLICY, model_speakers
 from .validation import unwrap_response, validate_result
+from .response_protocol import normalize_response, validate_normalization
 
 PROTOCOL = 'whole-line-grounded-v2'
 LEGACY_PROTOCOL = 'whole-line-grounded-v1'
 COLUMNS = ('source_id', 'node_id', 'node_order', 'file', 'line', 'role', 'message', 'text', 'document_type')
 FIELDS = ('conclusion', 'reason', 'boundary')
 MAX_ITEMS, MAX_QUESTIONS, MAX_REFS, MAX_EXPANDED_BYTES = 128, 32, 16, 8_000_000
+EXTRACT_KEYS = ('items', 'open_questions')
+REVIEW_KEYS = (*EXTRACT_KEYS, 'review_notes', 'field_checks')
 USER_ATTRIBUTION = re.compile(
     r'(?:用户|需求方|业务方)(?:\s|已经|已|曾经|曾|明确|最终|直接|再次|反复|之前|后来|特别|也|还|仍|的){0,5}'
     r'(?:要求|指定|否决|确认|决定|强调|提出|纠正|建议|反馈|表示|希望|认为|同意|拒绝|授权|指示|说)')
@@ -430,6 +433,58 @@ def review_with_literal_hints(payload, sample, *, policy=POLICY):
         raise
 
 
+def grounded_snapshot(sample, reviewed, requested, effective, metrics, calls):
+    """Publish the same validated snapshot shape for live runs and explicit offline replay."""
+    contract = describe_input(sample)
+    prompt_hash = grounded_prompt_hash(requested.get('grounded_strategy'))
+    result = {**reviewed, 'schema_version': 5, 'extraction_protocol': PROTOCOL,
+              'input_scope': contract['input_scope'], 'scope': contract['input_scope'],
+              'nodes': contract['nodes'], 'input_contract': contract,
+              'sample_id': sample.sample_id, 'stage': sample.stage, 'mode': 'grounded',
+              'input_fingerprint': sample.fingerprint, 'input_file_hashes': sample.file_hashes,
+              'prompt_hash': prompt_hash, 'source_columns': list(COLUMNS),
+              'run_signature': signature(sample, requested, prompt=prompt_hash), 'requested_config': requested,
+              'effective_config': effective, 'model': effective['model'],
+              'created_at': datetime.now(timezone.utc).isoformat(), 'version': __version__,
+              'metrics': metrics, 'calls': calls,
+              'checks': {'exact_citations': 'passed', 'model_review': True, 'human_review': 'pending',
+                         'official_score': None, 'empty_result': not bool(reviewed['items'])}}
+    if contract['input_scope'] == 'requirement':
+        result['requirement_id'] = sample.sample_id
+    return result
+
+
+def replay_wrapped_review(sample, raw_response, source_state, origin):
+    """Recover a complete received review without editing it or reissuing paid work."""
+    normalized, record = normalize_response(raw_response, REVIEW_KEYS)
+    if record is None or source_state.get('input_fingerprint') != sample.fingerprint:
+        raise ValueError('恢复需要完整单层包装复核和相同的原始材料')
+    strategy = source_state['effective_config'].get('grounded_strategy')
+    if (source_state.get('prompt_hash') != grounded_prompt_hash(strategy)
+            or source_state.get('input_file_hashes') != sample.file_hashes):
+        raise ValueError('原复核提示或材料摘要已变化，不能恢复')
+    matching = [step for step in source_state.get('steps', []) if step.get('step') == 'review'
+                and step.get('response_file') == origin.get('response_file')
+                and step.get('provider_execution') == 'response_received']
+    if (len(matching) != 1 or origin.get('response_digest') != digest(raw_response)
+            or source_state.get('effective_config_digest') != digest(source_state['effective_config'])):
+        raise ValueError('恢复回复缺少实际收到的请求绑定')
+    selected = matching[0].get('call_numbers', [])
+    calls = {call['number']: call for call in source_state.get('calls', [])}
+    if not selected or any(calls.get(number, {}).get('transport_status') != 'received' for number in selected):
+        raise ValueError('不能从执行未知或缺少回执的请求恢复')
+    reviewed = review_payload(normalized, sample, policy=grounded_policy(strategy))
+    if reviewed['grounding_proof']['status'] != 'model_supported':
+        raise GroundedNeedsReview('原复核仍有 unsupported 字段，不能恢复发布')
+    config = source_state['effective_config']
+    result = grounded_snapshot(sample, reviewed, config, config, source_state['metrics'], source_state['calls'])
+    result['response_recovery'] = {'policy': 'wrapped-review-replay-v1', 'original_response': raw_response,
+                                   'normalization': record, 'source_state_digest': digest(source_state),
+                                   'source_status': source_state['status'], 'origin': origin,
+                                   'new_model_calls': 0}
+    return result
+
+
 def extract_grounded(sample, client, run_dir):
     from .requirement_audit_run import AuditRun
     from .storage import write_json
@@ -454,7 +509,8 @@ def extract_grounded(sample, client, run_dir):
             review_system = SYNTHESIS
             review_input = synthesis_input(sources, topics)
         else:
-            first = run.checked(1, 'extract', system, sources, lambda p: decode_payload(p, sample, enforce_bindings=False))
+            first = run.checked(1, 'extract', system, sources, lambda p: decode_payload(p, sample, enforce_bindings=False),
+                                response_keys=EXTRACT_KEYS)
             review_system = REVIEW
             review_input = sources + '\n候选 ' + json.dumps(encode_result(first), ensure_ascii=False)
             hints = build_review_hints(first, sample)
@@ -473,25 +529,12 @@ def extract_grounded(sample, client, run_dir):
         reviewed = run.checked(2, 'review', review_system, review_input,
                                lambda p: review_with_literal_hints(p, sample, policy=policy),
                                repair_plan=lambda payload, error: plan_literal_repair(
-                                   payload, error, sample, max_refs=MAX_REFS))
+                                   payload, error, sample, max_refs=MAX_REFS), response_keys=REVIEW_KEYS)
         field_audit['reviewed'] = collect_field_issues(reviewed)
         if field_audit['draft'] or field_audit['reviewed']:
             write_json(run.path / 'field-review.json', field_audit, overwrite=bool(field_audit['draft']))
-        contract = describe_input(sample)
-        result = {**reviewed, 'schema_version': 5, 'extraction_protocol': PROTOCOL,
-                  'input_scope': contract['input_scope'], 'scope': contract['input_scope'],
-                  'nodes': contract['nodes'], 'input_contract': contract,
-                  'sample_id': sample.sample_id, 'stage': sample.stage, 'mode': 'grounded',
-                  'input_fingerprint': sample.fingerprint, 'input_file_hashes': sample.file_hashes,
-                  'prompt_hash': prompt_hash, 'source_columns': list(COLUMNS),
-                  'run_signature': signature(sample, requested.public(), prompt=prompt_hash), 'requested_config': requested.public(),
-                  'effective_config': client.config.public(), 'model': client.config.model,
-                  'created_at': datetime.now(timezone.utc).isoformat(), 'version': __version__,
-                  'metrics': client.metrics(), 'calls': client.calls,
-                  'checks': {'exact_citations': 'passed', 'model_review': True, 'human_review': 'pending',
-                             'official_score': None, 'empty_result': not bool(reviewed['items'])}}
-        if contract['input_scope'] == 'requirement':
-            result['requirement_id'] = sample.sample_id
+        result = grounded_snapshot(sample, reviewed, requested.public(), client.config.public(),
+                                   client.metrics(), client.calls)
         if reviewed['grounding_proof']['status'] == 'needs_review':
             write_json(run.path / 'draft.json', result)
             run.state['status'] = 'needs_review'
@@ -501,6 +544,11 @@ def extract_grounded(sample, client, run_dir):
         run.persist()
         result['audit_run'] = {'transport_policy': 'no-auto-http-retry', 'steps': len(run.state['steps']),
                                'wall_seconds': run.state['wall_seconds']}
+        normalized = [{key: step[key] for key in ('step', 'attempt', 'response_file',
+                      'normalized_response_file', 'protocol_normalization')}
+                      for step in run.state['steps'] if 'protocol_normalization' in step]
+        if normalized:
+            result['audit_run']['response_normalizations'] = normalized
         return result
     except BaseException:
         if run is not None:
@@ -577,4 +625,15 @@ def validate_grounded_saved(result, sample, client=None, mode=None):
     if (result.get('items') != replay['items'] or result.get('open_questions') != replay['open_questions']
             or proof != replay['grounding_proof'] or proof['status'] != 'model_supported'):
         raise ValueError('grounded 整行证据或字段证明与原文不一致')
+    if 'response_recovery' in result:
+        recovery = result['response_recovery']
+        if (not isinstance(recovery, dict) or recovery.get('policy') != 'wrapped-review-replay-v1'
+                or recovery.get('new_model_calls') != 0):
+            raise ValueError('复核恢复记录无效')
+        normalized, record = normalize_response(recovery.get('original_response'), REVIEW_KEYS)
+        validate_normalization(recovery.get('original_response'), normalized, recovery.get('normalization'), REVIEW_KEYS)
+        recovered = review_payload(normalized, sample, include_context=include_context,
+                                   include_retrieval=include_retrieval, policy=policy)
+        if any(result.get(key) != recovered[key] for key in ('items', 'open_questions', 'review_notes', 'grounding_proof')):
+            raise ValueError('恢复结果与原始包装复核的业务内容不一致')
     return result

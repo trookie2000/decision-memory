@@ -91,6 +91,8 @@ python3 -m decision_memory validate \
 
 用户归因缺少当前字段的用户原文时，修复请求会列出缺证的字段位置，例如 `items[2].reason` 或 `open_questions[1]`。模型在同一次修复中逐个补证，或按原文修正归因。
 
+完整对象的单层 `response` 包装可按精确字段集无损去除，原始及 normalized 回复和摘要证明分别保存；不接受字符串、null、递归包装或缺字段。已知包装失败的显式离线重放和冻结预测续用见 [包装兼容与验收恢复](response-envelope-recovery.md)，原失败记录与计费保留。
+
 `--mode baseline`、`artifact-only` 和 `verified` 保留作对照。旧阶段 verified 正常调用三次；旧需求 verified 正常调用两次。新 `run` 对所有模式都禁用 HTTP 自动重试。旧 `batch` 的恢复及重试行为仍独立保留。
 
 ## 失败、预算和费用
