@@ -8,6 +8,8 @@ Python 3.11+。运行时仅使用标准库。评委 `run` 生成 JSON、Markdown
 一次生成 JSON、Markdown、HTML 和真实调用回执；点击 HTML 来源可查看原文。完整需求改用 `--scope requirement`。
 配置、失败处理和报告说明见 [评委本地运行](docs/judge-run.md)。运行报告只记录实际执行，质量在固定输出后独立判卷。
 
+[虚构缓存样例 ZIP](examples/requirement-cache.zip) 采用题面目录格式，包含需求分析和技术设计两个阶段。可直接用上面的 `--dataset` 命令跑通，以 [样例运行说明](examples/requirement-cache/README.md) 核对结果。
+
 比赛提交使用单阶段输入。MyToken 模板开启条目资格审查，复核后筛掉有证据的重复或一次性条目。提交材料索引、最新本地分数及其适用范围见 [提交说明](docs/competition-submission.md)。
 
 实验版本 `941ff4f` 的两个完整需求合计严格覆盖 24/32（75%）、条目准确 24/26（92.31%）、固定十条来源抽查 10/10，达到本地三门槛。另一份解释材料的迁移检查未通过。合并后的输入协议和提示需要重新做真实模型验收，正式单阶段判卷和人工确认仍待完成。
