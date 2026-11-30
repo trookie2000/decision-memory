@@ -39,6 +39,8 @@ from .source_inventory import INSTRUCTIONS as INVENTORY
 from .source_inventory import POLICY as INVENTORY_POLICY
 from .source_inventory import validate_inventory
 from .sources import EARLY_PLAIN_SPEAKERS, MARKDOWN_SPEAKERS, SPEAKER_POLICY, model_speakers
+from .stage_completion import (PROMPT_POLICY as STAGE_COMPLETION_PROMPTS, PROVENANCE_POLICY,
+                               STRATEGY as STAGE_COMPLETION, complete_stage, validate_stage_completion)
 from .stage_review import INSTRUCTIONS as STAGE_REVIEW_INSTRUCTIONS
 from .stage_review import POLICY as SECTION_POLICY
 from .stage_review import STRATEGY as STAGE_REVIEW
@@ -244,7 +246,33 @@ EVIDENCE_RECONCILE_POLICY = {**POLICY, 'grounded_strategy': EVIDENCE_RECONCILE,
 EVIDENCE_RECONCILE_PROMPT_HASH = digest([PROMPT_HASH, SWEEP, RECONCILE, digest(EVIDENCE_RECONCILE_POLICY)])
 ITEM_ELIGIBILITY_POLICY = {**POLICY, 'grounded_strategy': ITEM_ELIGIBILITY,
                            'item_eligibility_version': ELIGIBILITY_VERSION}
-ITEM_ELIGIBILITY_PROMPT_HASH = digest([PROMPT_HASH, ELIGIBILITY_PROMPT, ITEM_ELIGIBILITY_POLICY])
+ITEM_STAGE_COMPLETENESS_V1 = '''
+发布前逐一问：只读这一条是否足以正确执行或验收？回查原文，把决定有效所需的前置、准确对象、
+并列入口、缺失和异常时的行为、适用范围及关键验收限制写在同一条正文中，勿要求读者拼接其他条目。
+共用数据口径的读、写、降级可在主体规则的边界互相交代必要关系。不同入口、不同故障对象或可独立复用的规则仍各自保留。
+容易误用的地方优先核对：展示名称和实际度量、字段接入和业务职责、只作回测和线上生效、默认与可配置、局部容错与需可靠的数据。
+允许用本阶段原文明示的对象或前提说明范围外不可据此判断，不把未提到的对象、接口或限制写成已确认事实。
+本字段应引用同时覆盖条件与动作的原文。新增数字、配置、接口或字段名时，必须在同字段引到写出该名称及关系的原文。
+如果原文仅确认行为，正文用业务语义准确描述，不额外附加实现名。按约束或验收逐项核对，优先补短而影响理解的边界，
+不为补边界新增纯接线、打点位置、一次执行记录或已写过的规则。
+'''
+PREVIOUS_RELEASES[(PROTOCOL, '0.4.3', digest([PROMPT_HASH, ELIGIBILITY_PROMPT, ITEM_ELIGIBILITY_POLICY]))] = (
+    ITEM_ELIGIBILITY_POLICY)
+PREVIOUS_RELEASES[(PROTOCOL, '0.4.3', digest([PROMPT_HASH, ELIGIBILITY_PROMPT, ITEM_ELIGIBILITY_POLICY,
+                                           ITEM_STAGE_COMPLETENESS_V1]))] = ITEM_ELIGIBILITY_POLICY
+ITEM_STAGE_COMPLETENESS = ITEM_STAGE_COMPLETENESS_V1 + '''
+给每个字段先选至多12个必要引文，为程序补入流程标题和规范引用留出位置。移除重复证据前核对它是否独立支持某个数字或条件。
+把精度限制写进定义计量的条目。仅当原文明示同一数据可漏计、延后或允许误差时，说明该机制无法满足更严格的精度或一致性要求。
+沿用接口或扩展点的条目须表明是哪个入口沿用自己的字段或 SDK 契约接入，同时保留适用职责与时效。不要借另一入口的 SDK 补证。
+'''
+ITEM_ELIGIBILITY_PROMPT_HASH = digest([PROMPT_HASH, ELIGIBILITY_PROMPT, ITEM_ELIGIBILITY_POLICY,
+                                      ITEM_STAGE_COMPLETENESS])
+STAGE_COMPLETION_V1_POLICY = {**POLICY, 'grounded_strategy': STAGE_COMPLETION,
+                              'completion_policy_digest': digest(STAGE_COMPLETION_PROMPTS)}
+PREVIOUS_RELEASES[(PROTOCOL, '0.4.3', digest([ITEM_ELIGIBILITY_PROMPT_HASH, STAGE_COMPLETION_V1_POLICY]))] = (
+    STAGE_COMPLETION_V1_POLICY)
+STAGE_COMPLETION_POLICY = {**STAGE_COMPLETION_V1_POLICY, 'completion_provenance_digest': digest(PROVENANCE_POLICY)}
+STAGE_COMPLETION_PROMPT_HASH = digest([ITEM_ELIGIBILITY_PROMPT_HASH, STAGE_COMPLETION_POLICY])
 RULE_DRAFT = 'rule-draft'
 RULE_DRAFT_INSTRUCTIONS = '''
 起草前，先按同一规则组织证据。用原文确定操作对象、适用阶段和最终生效的动作。
@@ -409,7 +437,7 @@ def synthesis_input(sources, topics):
 
 
 def initial_request(sample, strategy, *, max_input_chars=None):
-    if strategy in (STAGE_REVIEW, EVIDENCE_RECONCILE) and sample.stage == 'requirement':
+    if strategy in (STAGE_REVIEW, EVIDENCE_RECONCILE, STAGE_COMPLETION) and sample.stage == 'requirement':
         raise ValueError(f'{strategy} 只接受单阶段输入')
     sources = source_packet(sample)
     if strategy == EVIDENCE_RECONCILE and max_input_chars is not None:
@@ -444,14 +472,16 @@ def grounded_prompt_hash(strategy):
     return {'evidence-first': EVIDENCE_FIRST_PROMPT_HASH,
             'witness-review': WITNESS_PROMPT_HASH, STAGE_REVIEW: STAGE_REVIEW_PROMPT_HASH,
             EVIDENCE_RECONCILE: EVIDENCE_RECONCILE_PROMPT_HASH,
-            ITEM_ELIGIBILITY: ITEM_ELIGIBILITY_PROMPT_HASH, RULE_DRAFT: RULE_DRAFT_PROMPT_HASH}.get(strategy, PROMPT_HASH)
+            ITEM_ELIGIBILITY: ITEM_ELIGIBILITY_PROMPT_HASH, STAGE_COMPLETION: STAGE_COMPLETION_PROMPT_HASH,
+            RULE_DRAFT: RULE_DRAFT_PROMPT_HASH}.get(strategy, PROMPT_HASH)
 
 
 def grounded_policy(strategy):
     return {'evidence-first': EVIDENCE_FIRST_POLICY,
             'witness-review': WITNESS_REVIEW_POLICY, STAGE_REVIEW: STAGE_REVIEW_POLICY,
             EVIDENCE_RECONCILE: EVIDENCE_RECONCILE_POLICY,
-            ITEM_ELIGIBILITY: ITEM_ELIGIBILITY_POLICY, RULE_DRAFT: RULE_DRAFT_POLICY}.get(strategy, POLICY)
+            ITEM_ELIGIBILITY: ITEM_ELIGIBILITY_POLICY, STAGE_COMPLETION: STAGE_COMPLETION_POLICY,
+            RULE_DRAFT: RULE_DRAFT_POLICY}.get(strategy, POLICY)
 
 
 def _literal(items, policy):
@@ -741,7 +771,7 @@ def extract_grounded(sample, client, run_dir, *, step_progress=None, publish_par
         client.config = replace(requested, retries=0)
         strategy = requested.grounded_strategy
         prompt_hash = grounded_prompt_hash(strategy)
-        policy = grounded_policy(strategy)
+        policy = ITEM_ELIGIBILITY_POLICY if strategy == STAGE_COMPLETION else grounded_policy(strategy)
         system, sources = initial_request(sample, strategy, max_input_chars=requested.max_input_chars)
         run = AuditRun(run_dir, sample, client, requested.public(), prompt_hash=prompt_hash, progress=step_progress)
         draft_issues = []
@@ -797,6 +827,9 @@ def extract_grounded(sample, client, run_dir, *, step_progress=None, publish_par
                     review_input += extra
                     window_audit['sent_to_review'] = True
                 write_json(run.path / 'branch-window-review.json', window_audit)
+            if strategy in (ITEM_ELIGIBILITY, STAGE_COMPLETION) and sample.stage in ('analysis', 'design'):
+                if len(review_system + ITEM_STAGE_COMPLETENESS) + len(review_input) <= requested.max_input_chars:
+                    review_system += ITEM_STAGE_COMPLETENESS
         field_audit = {'policy': FOCUSED_REVIEW_POLICY['version'], 'semantic_certification': False,
                        'input_fingerprint': sample.fingerprint,
                        'draft': draft_issues, 'reviewed': None}
@@ -829,8 +862,10 @@ def extract_grounded(sample, client, run_dir, *, step_progress=None, publish_par
                                recover_validation=recover if publish_partial else None, response_keys=review_keys)
         if strategy == EVIDENCE_RECONCILE and reviewed['grounding_proof']['status'] == 'model_supported':
             reviewed = reconcile_review(sample, sources, reviewed, run, policy, keep_baseline=True)
-        if strategy == ITEM_ELIGIBILITY and reviewed['grounding_proof']['status'] == 'model_supported':
+        if strategy in (ITEM_ELIGIBILITY, STAGE_COMPLETION) and reviewed['grounding_proof']['status'] == 'model_supported':
             reviewed = eligibility_review(sample, reviewed, run, policy)
+            if strategy == STAGE_COMPLETION:
+                reviewed = complete_stage(sample, reviewed, run, STAGE_COMPLETION_POLICY)
         if sections is not None:
             audit = review_audit(section_checks, sections, sample, reviewed)
             reviewed['stage_review'] = audit
@@ -886,7 +921,7 @@ def validate_grounded_saved(result, sample, client=None, mode=None):
         raise ValueError('grounded 缺少运行配置')
     strategy = requested.get('grounded_strategy')
     if strategy not in (None, 'draft-review', 'evidence-first', 'witness-review', STAGE_REVIEW,
-                        EVIDENCE_RECONCILE, ITEM_ELIGIBILITY, RULE_DRAFT):
+                        EVIDENCE_RECONCILE, ITEM_ELIGIBILITY, STAGE_COMPLETION, RULE_DRAFT):
         raise ValueError('grounded 提取策略无效')
     current = (protocol, version, prompt) == (PROTOCOL, __version__, grounded_prompt_hash(strategy))
     if current:
@@ -899,7 +934,7 @@ def validate_grounded_saved(result, sample, client=None, mode=None):
         raise ValueError('grounded 提取策略与提示词不一致')
     contract = describe_input(sample)
     expected_scope = contract['input_scope']
-    if strategy in (STAGE_REVIEW, EVIDENCE_RECONCILE) and expected_scope != 'stage':
+    if strategy in (STAGE_REVIEW, EVIDENCE_RECONCILE, STAGE_COMPLETION) and expected_scope != 'stage':
         raise ValueError(f'{strategy} 只接受单阶段输入')
     if legacy:
         if 'input_contract' in result:
@@ -932,7 +967,8 @@ def validate_grounded_saved(result, sample, client=None, mode=None):
                   CONFIRMATION_POLICY, DEADLINE_POLICY, WRITTEN_DURATION_POLICY, HARDENED_SPEAKER_POLICY,
                   EARLY_PLAIN_TURN_POLICY, DURATION_POLICY, PREVIOUS_POLICY,
                   PREVIOUS_TURN_POLICY, V2_LOCAL_POLICY) or strategy in (
-                      'evidence-first', 'witness-review', STAGE_REVIEW, EVIDENCE_RECONCILE, ITEM_ELIGIBILITY, RULE_DRAFT):
+                      'evidence-first', 'witness-review', STAGE_REVIEW, EVIDENCE_RECONCILE, ITEM_ELIGIBILITY,
+                      STAGE_COMPLETION, RULE_DRAFT):
         if not (include_context and include_retrieval):
             raise ValueError('grounded 缺少当前来源规则证明')
     if (policy is V1_RELEASE_POLICY or policy is V2_RELEASE_POLICY) and (include_context or include_retrieval):
@@ -967,6 +1003,10 @@ def validate_grounded_saved(result, sample, client=None, mode=None):
         validate_eligibility(result, sample, policy)
     elif 'item_eligibility' in result:
         raise ValueError('此答卷协议不包含条目资格审查记录')
+    if policy in (STAGE_COMPLETION_V1_POLICY, STAGE_COMPLETION_POLICY):
+        validate_stage_completion(result, sample, policy)
+    elif 'stage_completion' in result:
+        raise ValueError('此答卷协议不包含覆盖复核记录')
     if policy not in (EVIDENCE_RECONCILE_POLICY, ITEM_ELIGIBILITY_POLICY) and 'baseline_publication_review' in result:
         raise ValueError('此答卷协议不包含原答卷的暂扣记录')
     if 'response_recovery' in result:

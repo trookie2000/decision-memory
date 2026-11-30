@@ -13,6 +13,71 @@ from test_grounded import reviewed
 
 
 class ItemEligibilityRunTests(unittest.TestCase):
+    def test_provenance_pass_requires_explicit_missing_original_evidence(self):
+        from decision_memory.stage_completion import _provenance
+
+        sample = make_sample('User: 原截图未随材料导出。', '错误由历史日志定位。', 'analysis')
+        empty = {'text': '未说明', 'evidence': []}
+        baseline = {'items': [{'kind': 'constraint',
+                               'conclusion': {'text': '错误由历史日志定位。', 'evidence': ['A00001']},
+                               'reason': empty, 'boundary': empty}], 'open_questions': []}
+        source = {key: row.text for key, row in sample.catalog.items()}
+        reply = {'proofs': [{'item': 'B001', 'field': 'boundary', 'text': '原截图未随材料导出。',
+                             'evidence': ['A00001'], 'cause': '限制现场证据'}], 'discard': []}
+        answer, audit = _provenance(sample, baseline, source, reply, None)
+        self.assertFalse(audit['applied'])
+        reply['proofs'][0]['evidence'] = ['D00001']
+        answer, audit = _provenance(sample, baseline, source, reply, None)
+        self.assertEqual(answer['items'][0]['boundary']['text'], '原截图未随材料导出。')
+        self.assertEqual(len(audit['applied']), 1)
+
+    def test_single_run_publishes_completed_stage_and_replays_it(self):
+        from decision_memory.grounded import decode_payload
+        from decision_memory.item_eligibility import build_input
+
+        sample = make_sample('User: Only in staging.', 'Replay checks run in staging.', 'design')
+        empty = {'text': '未说明', 'evidence': []}
+        draft = {'items': [{'conclusion': {'text': 'Replay checks run in staging.', 'evidence': ['A00001']},
+                            'reason': empty, 'boundary': empty}], 'open_questions': []}
+        request = build_input(sample, decode_payload(draft, sample))
+        decision = {'request_id': request['request_id'], 'decisions': [
+            {'id': 'B001', 'decision': 'keep', 'reason': 'constraint', 'witnesses': ['A00001'],
+             'related': None, 'notes': 'Current scope.'}]}
+        proof = {'proofs': [{'item': 'B001', 'field': 'boundary', 'text': 'Only in staging.',
+                             'evidence': ['D00001'], 'cause': 'Explicit limitation.'}]}
+        replies = (draft, reviewed(draft), decision, proof, {'restored': [], 'proofs': []})
+        with TemporaryDirectory() as tmp, model_server([(200, completion(reply)) for reply in replies]) \
+                as (endpoint, calls):
+            config = Config(endpoint, 'mock', api_key_env='', grounded_strategy='stage-completion')
+            root = Path(tmp) / 'run'
+            execute_run([sample], config, root)
+            saved = read_json(root / 'samples/001/result.json')
+            self.assertEqual(saved['items'][0]['boundary']['text'], 'Only in staging.')
+            self.assertEqual(len(calls), 5)
+            self.assertEqual(load_predictions(root), [saved])
+            validate_saved(saved, sample)
+            saved['stage_completion']['passes'][0]['plan']['edits'] = []
+            saved['result_digest'] = result_digest(saved)
+            with self.assertRaises(ValueError):
+                validate_saved(saved, sample)
+
+    def test_stage_review_requests_complete_rules_with_own_evidence(self):
+        sample = make_sample('User: Keep the replay rule confined to staging.',
+                             'Replay checks only run in staging.', 'design')
+        empty = {'text': '未说明', 'evidence': []}
+        draft = {'items': [{'conclusion': {'text': 'Replay checks run in staging.', 'evidence': ['A00001']},
+                            'reason': empty, 'boundary': empty}], 'open_questions': []}
+        replies = (draft, reviewed(draft), {'request_id': 'stale', 'decisions': []})
+        with TemporaryDirectory() as tmp, model_server([(200, completion(reply)) for reply in replies]) \
+                as (endpoint, calls):
+            config = Config(endpoint, 'mock', api_key_env='', grounded_strategy='item-eligibility')
+            execute_run([sample], config, Path(tmp) / 'run')
+        self.assertEqual(len(calls), 3)
+        self.assertIn('只读这一条是否足以正确执行或验收', calls[1]['messages'][0]['content'])
+        self.assertIn('本字段应引用同时覆盖条件与动作的原文', calls[1]['messages'][0]['content'])
+        self.assertIn('先选至多12个必要引文', calls[1]['messages'][0]['content'])
+        self.assertIn('把精度限制写进定义计量的条目', calls[1]['messages'][0]['content'])
+
     def test_all_held_initial_items_cannot_look_like_an_empty_draft(self):
         sample = make_sample('User: Confirm delivery.', 'Closing requires delivery.', 'design')
         empty = {'text': '未说明', 'evidence': []}

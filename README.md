@@ -115,6 +115,15 @@ python3 -m decision_memory requirement inspect \
   --config config.local.toml --mode baseline --output runs/official-one/result.json
 ```
 
+需要提交单阶段答卷时，在配置的 `[model]` 中设置 `grounded_strategy = "stage-completion"`，运行一次命令。
+
+```bash
+python3 -m decision_memory run --dataset data/public-samples.zip --scope stage \
+  --config config.local.toml --output runs/submission
+```
+
+程序先生成和复核条目，再按原文补充适用范围，处理引文超限，并核对同一条规则的精度与接口约束。评委打开 `runs/submission/report.html`，或读取 `samples/*/result.json`。这些文件已经包含复核后的最终结果。模型调用通常为每阶段 5 至 6 次。原文明示缺少截图或原始日志时额外检查诊断和验收的证据范围。复核回包和修改依据保存在该阶段的 `audit/`。作答过程只读取样本材料。
+
 单个阶段可使用任意 UTF-8 Markdown 文件。
 
 ```bash

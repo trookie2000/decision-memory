@@ -42,7 +42,7 @@ def parser():
     judge.add_argument('--config', required=True, type=Path)
     judge.add_argument('--mode', choices=STAGE_MODES, default='grounded')
     judge.add_argument('--output', required=True, type=Path)
-    judge.add_argument('--max-http-attempts', type=int, default=32)
+    judge.add_argument('--max-http-attempts', type=int)
     batch = commands.add_parser('batch', help='对官方格式样本批量提取')
     batch.add_argument('--dataset', required=True, type=Path)
     add_model_arguments(batch)
@@ -505,8 +505,13 @@ def run(args):
                                        sample_id=args.sample_id, requirement_id=args.requirement_id)
             discovery = describe_run_inputs(dataset=args.dataset, scope=args.scope, sample_id=args.sample_id,
                                             requirement_id=args.requirement_id)
-            report = execute_run(samples, Config.load(args.config), args.output, scope=args.scope, mode=args.mode,
-                                 max_http_attempts=args.max_http_attempts, progress=progress, input_discovery=discovery)
+            config = Config.load(args.config)
+            attempts = args.max_http_attempts
+            if attempts is None:
+                attempts = 64 if args.scope == 'stage' and args.mode == 'grounded' and (
+                    config.grounded_strategy == 'stage-completion') else 32
+            report = execute_run(samples, config, args.output, scope=args.scope, mode=args.mode,
+                                 max_http_attempts=attempts, progress=progress, input_discovery=discovery)
             if progress is not None:
                 progress.finish(report['status'], report.get('stop_reason'))
         skipped = discovery['skipped_requirements'] if discovery else []

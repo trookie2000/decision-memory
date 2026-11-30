@@ -14,6 +14,8 @@ json_mode = true
 # grounded_strategy = "evidence-first"
 # Alternative review strategy: surface evidence used by other fields in the same item.
 # grounded_strategy = "witness-review"
+# 单阶段提交配置。run 在写出最终答卷前补全条目范围并复核引文。
+# grounded_strategy = "stage-completion"
 
 # Optional: only enable when supported by the selected gateway/model.
 # stream = true

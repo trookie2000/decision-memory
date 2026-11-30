@@ -154,8 +154,9 @@ def execute_run(samples, config, output, *, scope='stage', mode='grounded', max_
         raise ValueError('输入实际范围与 scope 不一致')
     if len({s.sample_id for s in samples}) != len(samples):
         raise ValueError('样本编号重复')
-    if type(max_http_attempts) is not int or not 1 <= max_http_attempts <= 32:
-        raise ValueError('max_http_attempts 需要1至32')
+    ceiling = 64 if scope == 'stage' and mode == 'grounded' and config.grounded_strategy == 'stage-completion' else 32
+    if type(max_http_attempts) is not int or not 1 <= max_http_attempts <= ceiling:
+        raise ValueError(f'max_http_attempts 需要1至{ceiling}')
     for value, upper in ((max_input_tokens, 500_000), (max_output_tokens, 100_000), (max_seconds, 2700)):
         if type(value) is not int or not 1 <= value <= upper:
             raise ValueError('token 和时间预算超出允许范围')

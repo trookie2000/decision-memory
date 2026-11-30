@@ -196,8 +196,10 @@ class Config:
                 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'):
             raise ValueError('reasoning_effort 需要接口支持的推理强度名称')
         if self.grounded_strategy not in (None, 'draft-review', 'evidence-first', 'witness-review',
-                                          'stage-review', 'evidence-reconcile', 'item-eligibility', 'rule-draft'):
-            raise ValueError('grounded_strategy 需要 draft-review、evidence-first、witness-review、stage-review、evidence-reconcile、item-eligibility 或 rule-draft')
+                                          'stage-review', 'evidence-reconcile', 'item-eligibility', 'stage-completion',
+                                          'rule-draft'):
+            raise ValueError('grounded_strategy 无效，可选 draft-review、evidence-first、witness-review、'
+                             'stage-review、evidence-reconcile、item-eligibility、stage-completion、rule-draft')
         for name, low, high in (('timeout', 1, 600), ('retries', 0, 3),
                                 ('max_tokens', 1, 64000), ('max_input_chars', 100, 1_000_000)):
             value = getattr(self, name)
