@@ -14,6 +14,7 @@ from .requirement_memory import compile_memory
 from .requirement_pipeline import EXTRACT, REVIEW, requirement_result
 from .storage import write_json, write_text
 from .requirements import supplement_hash, supplement_prompt
+from .response_protocol import normalize_response
 from .validation import unwrap_response
 
 AUDIT_INSTRUCTIONS = '''
@@ -154,7 +155,7 @@ class AuditRun:
         write_json(self.path / 'state.json', self.state, overwrite=True)
 
     def checked(self, number, name, system, user, validator, *, allow_repair=True, repair_plan=None,
-                retry_with_previous_response=True, recover_validation=None):
+                retry_with_previous_response=True, recover_validation=None, response_keys=None):
         original = user
         required_markers = set()
         project = None
@@ -227,6 +228,14 @@ class AuditRun:
             if recover_validation is not None and project is not None:
                 recovery_markers = recovery_markers | _review_markers(payload)
             try:
+                if response_keys is not None:
+                    payload, normalization = normalize_response(payload, response_keys)
+                    if normalization is not None:
+                        normalized_file = f'{number:02d}-{name}-{attempt}.normalized.json'
+                        write_json(self.path / normalized_file, payload)
+                        step.update(protocol_normalization=normalization, normalized_response_file=normalized_file)
+                        self.persist()
+                applied = payload
                 if project:
                     applied = project(payload)
                     applied_filename = f'{number:02d}-{name}-{attempt}.applied.json'
@@ -241,7 +250,8 @@ class AuditRun:
                 if recover_validation is not None:
                     recovery_markers = recovery_markers | markers
                     if recovery_markers <= readable:
-                        recovery_inputs.append((applied, step.get('applied_response_file', filename)))
+                        source = step.get('applied_response_file') or step.get('normalized_response_file', filename)
+                        recovery_inputs.append((applied, source))
                     else:
                         raise ValueError('复核回复含有无法绑定至实际条目的待复核标记')
                 result = validator(applied)
