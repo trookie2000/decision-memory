@@ -33,7 +33,9 @@ def describe_input(sample):
                 locations[key] = {'node_id': node['id'], 'node_order': node['order']}
     else:
         nodes = []
-        locations = {key: {'node_id': sample.stage, 'node_order': 0} for key in sample.catalog}
+        locations = {key: ({'node_id': None, 'node_order': None} if source.document_type == 'supplement'
+                           else {'node_id': sample.stage, 'node_order': 0})
+                     for key, source in sample.catalog.items()}
     if whole and (len(nodes) > MAX_NODES or sample.input_bytes > MAX_REQUIREMENT_BYTES):
         raise ValueError('整个需求最多 64 个节点、8 MB；不截断材料')
     stages = {node['id']: node['stage'] for node in nodes}
@@ -44,7 +46,8 @@ def describe_input(sample):
         location = locations[key]
         identity = source.file, location['node_id']
         document = {'file': source.file, 'document_type': source.document_type, **location,
-                    'stage': stages.get(location['node_id']) if whole else sample.stage}
+                    'stage': (stages.get(location['node_id']) if whole else
+                              None if source.document_type == 'supplement' else sample.stage)}
         if identity in documents and documents[identity] != document:
             raise ValueError('同一文件的材料类型或节点不一致：' + source.file)
         documents[identity] = document

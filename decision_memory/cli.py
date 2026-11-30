@@ -12,7 +12,7 @@ from .client import Config, ModelClient, ModelError
 from .collaboration import BattleConfig, DocsCLI, MarioMCP, TransportError
 from .evaluation import make_worksheet, score_worksheet, validate_references
 from .pipeline import MODES, STAGE_MODES, extract
-from .sources import BATTLE_STAGES, STAGES, discover_requirements, discover_samples, load_sample
+from .sources import BATTLE_STAGES, STAGE_ORDER, STAGES, discover_requirements, discover_samples, load_sample
 from .storage import read_json, render_markdown, save_result, validate_saved, write_json, write_text
 
 
@@ -437,8 +437,9 @@ def discover(path, unit='requirement', sample_id=None):
 
 def inspect_dataset(path, unit='requirement'):
     from .input_contract import describe_input
+    from .sources import discover_inputs, discovery_summary
     samples = discover(path, unit)
-    return {'samples': [{'sample_id': sample.sample_id, 'stage': sample.stage,
+    return {'input_discovery': discovery_summary(discover_inputs(path)), 'samples': [{'sample_id': sample.sample_id, 'stage': sample.stage,
                          'fingerprint': sample.fingerprint,
                          'file_hashes': sample.file_hashes,
                          'documents': sample.documents(),
@@ -497,18 +498,22 @@ def run(args):
     if args.command == 'run':
         from .judge_run import execute_run, load_run_samples
         from .run_progress import TerminalRunProgress
+        from .judge_run import describe_run_inputs
         terminal = TerminalRunProgress(sys.stderr, args.scope) if sys.stderr.isatty() else nullcontext()
         with terminal as progress:
             samples = load_run_samples(dataset=args.dataset, manifest=args.manifest, scope=args.scope,
                                        sample_id=args.sample_id, requirement_id=args.requirement_id)
+            discovery = describe_run_inputs(dataset=args.dataset, scope=args.scope, sample_id=args.sample_id,
+                                            requirement_id=args.requirement_id)
             report = execute_run(samples, Config.load(args.config), args.output, scope=args.scope, mode=args.mode,
-                                 max_http_attempts=args.max_http_attempts, progress=progress)
+                                 max_http_attempts=args.max_http_attempts, progress=progress, input_discovery=discovery)
             if progress is not None:
                 progress.finish(report['status'], report.get('stop_reason'))
+        skipped = discovery['skipped_requirements'] if discovery else []
         return {'output': str(args.output), 'status': report['status'], 'succeeded': report['succeeded'],
                 'published': report['published'], 'review_pending': report['review_pending'], 'failed': report['failed'],
-                'metrics': report['metrics'], 'quality': report['quality']}, (
-                    0 if report['status'] in ('completed', 'completed_with_review') else 2)
+                'skipped_requirements': skipped, 'metrics': report['metrics'], 'quality': report['quality']}, (
+                    0 if report['status'] in ('completed', 'completed_with_review') and not skipped else 2)
     if args.command == 'field':
         return run_field(args)
     if args.command == 'requirement':
@@ -558,7 +563,7 @@ def run(args):
             sample = result_sample(result, dataset=args.dataset, manifest=args.manifest)
         elif args.dataset:
             unit = ('requirement' if result.get('stage') == 'requirement' else
-                    'stage' if result.get('stage') in STAGES else args.unit)
+                    'stage' if result.get('stage') in STAGE_ORDER else args.unit)
             matches = [sample for sample in discover(args.dataset, unit) if sample.sample_id == result.get('sample_id')]
             if len(matches) != 1:
                 raise ValueError('样本包内未找到结果对应的唯一样本')

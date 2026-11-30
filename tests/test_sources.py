@@ -129,12 +129,21 @@ class SourceTests(unittest.TestCase):
         self.assertNotIn('设计中', samples[0].prompt_text())
         self.assertNotIn('禁止泄漏', ''.join(item.prompt_text() for item in samples))
 
-    def test_missing_final_artifact_is_an_error(self):
+    def test_stage_without_final_artifact_keeps_its_dialogue(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'samples.zip'
             with zipfile.ZipFile(path, 'w') as archive:
-                archive.writestr('REQ-1/上下文/需求确认记录.md', '已确认')
-            with self.assertRaisesRegex(ValueError, '缺少'):
+                archive.writestr('REQ-1/上下文/需求确认记录.md', '**用户：** 已确认')
+            [sample] = discover_samples(path)
+        self.assertEqual((sample.sample_id, sample.stage), ('REQ-1-analysis', 'analysis'))
+        self.assertEqual({source.document_type for source in sample.catalog.values()}, {'dialogue'})
+
+    def test_requirement_without_any_recognizable_stage_reports_why(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'samples.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('REQ-1/产物/终稿.md', '没有标题，也看不出阶段')
+            with self.assertRaisesRegex(ValueError, '未识别出任何阶段'):
                 discover_samples(path)
 
 

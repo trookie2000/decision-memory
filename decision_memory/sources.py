@@ -9,13 +9,34 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 MAX_FILE_BYTES = 2_000_000
+# Exact file names of the published sample format. They are recognized first and keep
+# archived source IDs and fingerprints unchanged; other names are recognized by keywords.
 STAGES = {
     'analysis': ('需求确认记录.md', '需求分析.md'),
     'design': ('技术设计确认记录.md', '技术方案.md'),
 }
-# Requirement-level input: nodes are processed in this order (需求分析 → 技术设计).
+# Legacy battle / manifest node order.
 NODE_ORDER = ('analysis', 'design')
-NODE_LABELS = {'analysis': '需求分析', 'design': '技术设计'}
+# Known R&D stages in workflow order. Files whose stage cannot be recognized stay supplementary.
+STAGE_ORDER = ('analysis', 'design', 'coding', 'testing')
+NODE_LABELS = {'analysis': '需求分析', 'design': '技术设计', 'coding': '编码', 'testing': '测试'}
+# Specific phrases decide first; a generic word is used only when no specific phrase matches.
+# Matching more than one stage at the same strength is ambiguous and never guessed.
+STAGE_PHRASES = {
+    'analysis': ('需求分析', '需求确认', '需求评审', '需求阶段'),
+    'design': ('技术设计', '技术方案', '设计方案', '架构设计', '概要设计', '详细设计', '系统设计', '设计阶段',
+               'design', 'architecture'),
+    'coding': ('编码', '开发确认', '开发记录', '开发说明', '开发阶段', '代码实现', '实现说明', '实现记录',
+               'coding', 'implementation'),
+    'testing': ('测试方案', '测试计划', '测试用例', '测试报告', '测试确认', '测试记录', '测试阶段',
+                'testing', 'test plan', 'test case'),
+}
+# File-name-only phrases: a requirement document is the earliest stage, so later stages still override it.
+STAGE_FILE_PHRASES = {'analysis': ('需求说明', '需求文档', '产品需求', 'prd')}
+# Generic words are trusted in file names only; a title such as "计数实现口径" must not create a stage.
+STAGE_WORDS = {'design': ('设计', '架构'), 'coding': ('开发',), 'testing': ('测试',)}
+STAGE_MARKER = re.compile(r'[（(]([^（）()]{1,16})阶段[)）]')
+DISCOVERY_POLICY = 'stage-recognition-v1'
 REQUIREMENT = 'requirement'
 BATTLE_STAGES = ('analysis', 'design', REQUIREMENT)
 ROLE = re.compile(r'^\s*\*\*(AGENT|用户|assistant|user)\s*[:：]?\*\*', re.I)
@@ -93,8 +114,8 @@ class Sample:
 
 def make_sample(dialogue: str, artifact: str, stage: str, sample_id: str = 'sample',
                 dialogue_name: str = 'dialogue.md', artifact_name: str = 'artifact.md') -> Sample:
-    if stage not in STAGES:
-        raise ValueError('stage 必须为 analysis 或 design')
+    if stage not in STAGE_ORDER:
+        raise ValueError('stage 必须为 ' + '、'.join(STAGE_ORDER) + ' 之一')
     return index_materials(dialogue, artifact, stage, sample_id, dialogue_name, artifact_name)
 
 
@@ -205,11 +226,14 @@ def model_speakers(sample, *, policy=SPEAKER_POLICY):
     return metadata
 
 
-def index_document(catalog, prefix, name, text, node=None, default_role='material', document_type=None):
+def index_document(catalog, prefix, name, text, node=None, default_role='material', document_type=None,
+                   group=None):
     """Index one file. Artifact lines are 'artifact'; context lines inherit their message's speaker.
 
     A context file without any speaker marker (e.g. a data-definition note) is supplementary
     material: its lines get default_role ('material' for requirement inputs).
+    group, when given, only namespaces source IDs (e.g. a second artifact of one stage);
+    it never assigns chronology.
     """
     document_type = document_type or ('artifact' if prefix == 'A' else 'dialogue')
     if document_type not in DOCUMENT_TYPES:
@@ -219,7 +243,8 @@ def index_document(catalog, prefix, name, text, node=None, default_role='materia
     message, role = 0, ('artifact' if document_type == 'artifact' else
                         ('material' if document_type == 'supplement' else
                          (None if has_speakers else default_role)))
-    tag = prefix if node is None else f'{prefix}{node}-'
+    label = group if group is not None else node
+    tag = prefix if label is None else f'{prefix}{label}-'
     for number, line in enumerate(lines, 1):
         if has_speakers and (match := ROLE.match(line)):
             message += 1
@@ -265,7 +290,7 @@ def requirement_from_documents(sample_id: str, documents: list[dict]) -> Sample:
             'supplement' if document['label'].startswith('补充材料：') else
             ('artifact' if document['kind'] == 'A' else 'dialogue'))
         index_document(catalog, document['kind'], document['name'], text, document['node'],
-                       document_type=document_type)
+                       document_type=document_type, group=document.get('group'))
         if document_type != 'supplement':
             node_stages.setdefault(document['node'], document['label'])
         file_hashes[document['name']] = hashlib.sha256(text.encode('utf-8')).hexdigest()
@@ -308,15 +333,205 @@ def load_sample(dialogue: Path, artifact: Path, stage: str) -> Sample:
                        dialogue.parent.name + '-' + stage, str(dialogue), str(artifact))
 
 
+def _phrase_in(text, phrase):
+    if phrase.isascii():
+        return re.search(r'(?<![a-z])' + re.escape(phrase) + r'(?![a-z])', text) is not None
+    return phrase in text
+
+
+def _stage_of_segment(text, generic=True):
+    """Return (stage, ambiguous) for one short label; never guess between two stages."""
+    text = text.lower()
+    named = {stage: (*STAGE_PHRASES[stage], *STAGE_FILE_PHRASES.get(stage, ())) for stage in STAGE_ORDER}
+    for table in ((named, STAGE_WORDS) if generic else (STAGE_PHRASES,)):
+        hits = [stage for stage in STAGE_ORDER if any(_phrase_in(text, p) for p in table.get(stage, ()))]
+        if len(hits) == 1:
+            return hits[0], False
+        if hits:
+            return None, True
+    return None, False
+
+
+def stage_of_label(label, generic=True):
+    """Recognize a stage from a file stem or title.
+
+    An explicit "（X阶段）" marker wins. Otherwise segments split by title separators are read
+    in order, so "测试方案：验证技术方案" is a test document, not an ambiguous one.
+    """
+    if marker := STAGE_MARKER.search(label):
+        stage, ambiguous = _stage_of_segment(marker[1] + '阶段')
+        if stage or ambiguous:
+            return stage, ambiguous
+    ambiguous = False
+    for segment in re.split(r'[：:｜|/—\-]+|\s[-–]\s', label):
+        if not segment.strip():
+            continue
+        stage, unclear = _stage_of_segment(segment, generic)
+        if stage:
+            return stage, False
+        ambiguous = ambiguous or unclear
+    return None, ambiguous
+
+
+def document_title(text):
+    for line in text.removeprefix('\ufeff').splitlines()[:20]:
+        if line.strip().startswith('#'):
+            return line.strip().lstrip('#').strip()
+    return ''
+
+
+def has_dialogue_turns(text):
+    lines = list(enumerate(text.removeprefix('\ufeff').splitlines(), 1))
+    if any(ROLE.match(line) for _, line in lines):
+        return True
+    turns, _ = _dialogue_turns(lines, policy=SPEAKER_POLICY)
+    return any(role in ('user', 'agent') for role in turns.values())
+
+
+def classify_requirement(requirement, entries, wanted=lambda stage: True):
+    """Assign each file a stage and document type, recording the basis of every decision.
+
+    Exact published names first, then file-name keywords, then the document title.
+    A context file counts as dialogue only when it has speaker turns. Anything that
+    cannot be placed is kept as a supplement with unknown chronology, never guessed.
+    Files already placed by name in an unwanted stage are not opened.
+    """
+    legacy = {}
+    for stage, (dialogue_name, artifact_name) in STAGES.items():
+        legacy[('上下文', dialogue_name)] = stage
+        legacy[('产物', artifact_name)] = stage
+    files, groups, supplements = [], {}, []
+    for entry in entries:
+        record = {'file': entry['name'], 'folder': entry['folder'], 'stage': None,
+                  'document_type': 'supplement', 'basis': 'unrecognized'}
+        files.append(record)
+        text = None
+        stage = legacy.get((entry['folder'], entry['file']))
+        if stage:
+            record['basis'] = 'exact-filename'
+        else:
+            stage, ambiguous = stage_of_label(PurePosixPath(entry['file']).stem)
+            record['basis'] = 'filename-keyword' if stage else 'ambiguous-filename' if ambiguous else 'unrecognized'
+            if stage is None:
+                text = entry['read']()
+                stage, title_ambiguous = stage_of_label(document_title(text), generic=False)
+                if stage:
+                    record['basis'] = 'title-keyword'
+                elif title_ambiguous and record['basis'] == 'unrecognized':
+                    record['basis'] = 'ambiguous-title'
+        if stage is not None and not wanted(stage):
+            kind = 'dialogue' if entry['folder'] == '上下文' else 'artifact'
+            record.update(stage=stage, document_type=kind, read=False)
+            groups.setdefault(stage, {'dialogues': [], 'artifacts': []})
+            continue
+        if text is None:
+            text = entry['read']()
+        if not text.strip():
+            record.update(stage=None, document_type=None, basis='empty')
+            continue
+        if (stage and entry['folder'] == '上下文' and record['basis'] != 'exact-filename'
+                and not has_dialogue_turns(text)):
+            stage, record['basis'] = None, 'context-without-speaker-turns'
+        loaded = {**entry, 'text': text}
+        if stage is None:
+            supplements.append(loaded)
+            continue
+        kind = 'dialogue' if entry['folder'] == '上下文' else 'artifact'
+        record.update(stage=stage, document_type=kind)
+        groups.setdefault(stage, {'dialogues': [], 'artifacts': []})[kind + 's'].append(loaded)
+    stages = [{'stage': stage, 'label': NODE_LABELS[stage], **groups[stage]} for stage in STAGE_ORDER
+              if stage in groups and (groups[stage]['dialogues'] or groups[stage]['artifacts'] or not wanted(stage))]
+    return {'requirement': requirement, 'files': files, 'stages': stages, 'supplements': supplements}
+
+
+def discover_inputs(path: Path, selected=lambda requirement: True, wanted=lambda stage: True) -> list[dict]:
+    """Classify every Markdown file of each selected requirement. Read errors stay per requirement."""
+    grouped = {}
+    for entry in list_requirement_files(path, selected):
+        grouped.setdefault(entry['requirement'], []).append(entry)
+    results = []
+    for requirement, entries in sorted(grouped.items()):
+        try:
+            result = classify_requirement(requirement, entries, wanted)
+            if not any(group['dialogues'] or group['artifacts'] for group in result['stages']) and not any(
+                    not wanted(group['stage']) for group in result['stages']):
+                result['error'] = '未识别出任何阶段的对话或产物；材料未被猜测归属'
+        except (ValueError, UnicodeDecodeError, OSError, zipfile.BadZipFile) as error:
+            result = {'requirement': requirement, 'stages': [], 'supplements': [],
+                      'files': [{'file': entry['name'], 'folder': entry['folder']} for entry in entries],
+                      'error': str(error)}
+        results.append(result)
+    return results
+
+
+def discovery_summary(inputs) -> dict:
+    """JSON-safe description of how each input file was recognized; contains no file text."""
+    return {'policy': DISCOVERY_POLICY, 'requirements': [
+        {'requirement': item['requirement'], 'stages': [group['stage'] for group in item['stages']],
+         'files': item['files'], **({'error': item['error']} if item.get('error') else {})}
+        for item in inputs]}
+
+
+def build_stage_sample(requirement, stage, dialogues, artifacts, supplements=()) -> Sample:
+    """One stage's own dialogue and artifacts plus requirement-level supplements.
+
+    The published one-dialogue/one-artifact case is built exactly as before, so archived
+    IDs, fingerprints and request bodies stay identical. Extra files get namespaced IDs.
+    """
+    sample_id = f'{requirement}-{stage}'
+    if len(dialogues) == 1 and len(artifacts) == 1 and not supplements:
+        return index_materials(dialogues[0]['text'], artifacts[0]['text'], stage, sample_id,
+                               dialogues[0]['name'], artifacts[0]['name'])
+    if not dialogues and not artifacts:
+        raise ValueError('阶段缺少对话和产物：' + sample_id)
+    catalog, file_hashes, parts, group = {}, {}, [], 1
+    ordered = ([('D', entry, 'dialogue', index == 0) for index, entry in enumerate(dialogues)] +
+               [('A', entry, 'artifact', index == 0) for index, entry in enumerate(artifacts)] +
+               [('D' if entry['folder'] == '上下文' else 'A', entry, 'supplement', False) for entry in supplements])
+    for prefix, entry, document_type, primary in ordered:
+        text = entry['text']
+        if len(text.encode('utf-8')) > MAX_FILE_BYTES:
+            raise ValueError('单份材料超过 2 MB 输入上限')
+        if entry['name'] in file_hashes:
+            raise ValueError('同一文件重复出现：' + entry['name'])
+        if not primary:
+            group += 1
+        index_document(catalog, prefix, entry['name'], text,
+                       default_role=None if document_type == 'dialogue' else 'material',
+                       document_type=document_type, group=None if primary else group)
+        file_hashes[entry['name']] = hashlib.sha256(text.encode('utf-8')).hexdigest()
+        parts.append([prefix, document_type, entry['name'], text])
+    fingerprint = hashlib.sha256(json.dumps(['stage-documents-v1', stage, parts], ensure_ascii=False)
+                                 .encode()).hexdigest()
+    return Sample(sample_id, stage, fingerprint, catalog, file_hashes,
+                  sum(len(part[3].encode('utf-8')) for part in parts))
+
+
+def _stage_selector(sample_id, requirement_id):
+    def selected(requirement):
+        if requirement_id is not None and requirement != requirement_id:
+            return False
+        return sample_id is None or any(sample_id == f'{requirement}-{stage}' for stage in STAGE_ORDER)
+    return selected
+
+
 def discover_samples(path: Path, sample_id: str | None = None, *, requirement_id: str | None = None) -> list[Sample]:
-    """Read recognized stage pairs from a ZIP or directory, never annotation contents."""
-    samples = [make_sample(pair['dialogue'], pair['artifact'], pair['stage'], pair['requirement'] + '-' + pair['stage'],
-                           pair['dialogue_name'], pair['artifact_name'])
-               for pair in discover_pairs(path, lambda requirement, stage:
-                                          (sample_id is None or requirement + '-' + stage == sample_id)
-                                          and (requirement_id is None or requirement == requirement_id))]
+    """One sample per recognized stage; never reads annotations or other stages' files."""
+    samples, errors = [], []
+    wanted = (lambda stage: True) if sample_id is None else (
+        lambda stage: any(sample_id.endswith('-' + name) and name == stage for name in STAGE_ORDER))
+    for item in discover_inputs(path, _stage_selector(sample_id, requirement_id), wanted):
+        if item.get('error'):
+            errors.append(f"{item['requirement']}：{item['error']}")
+            continue
+        for group in item['stages']:
+            if (sample_id is not None and f"{item['requirement']}-{group['stage']}" != sample_id) or not (
+                    group['dialogues'] or group['artifacts']):
+                continue
+            samples.append(build_stage_sample(item['requirement'], group['stage'], group['dialogues'],
+                                              group['artifacts'], item['supplements']))
     if not samples:
-        raise ValueError('未找到官方格式的阶段样本')
+        raise ValueError('未找到可识别的阶段样本' + ('：' + '；'.join(errors) if errors else ''))
     if len({item.sample_id for item in samples}) != len(samples):
         raise ValueError('样本编号重复，请使用不同需求目录名')
     return sorted(samples, key=lambda sample: sample.sample_id)
@@ -325,42 +540,33 @@ def discover_samples(path: Path, sample_id: str | None = None, *, requirement_id
 def discover_requirements(path: Path, sample_id: str | None = None) -> list[Sample]:
     """One sample per requirement directory, reading every Markdown file under 上下文/ and 产物/.
 
-    The folder structure is fixed but the files are not: besides the known stage pairs
-    (需求分析 → 技术设计, in that order) a requirement may carry extra files such as a data
-    definition note. Only known stages become ordered nodes. Other files receive stable
-    source-group IDs and document_type=supplement, with no inferred chronology.
+    The folder structure is fixed but the files are not. Recognized stages become ordered
+    nodes (需求分析 → 技术设计 → 编码 → 测试); everything else is a supplement with no
+    inferred chronology.
     """
-    known = {}
-    for stage in NODE_ORDER:
-        dialogue_name, artifact_name = STAGES[stage]
-        known[('上下文', dialogue_name)] = stage
-        known[('产物', artifact_name)] = stage
-    grouped = {}
-    for entry in list_requirement_files(path, lambda requirement: sample_id is None or requirement == sample_id):
-        grouped.setdefault(entry['requirement'], []).append(entry)
-    samples = []
-    for requirement, entries in sorted(grouped.items()):
-        stages = [stage for stage in NODE_ORDER
-                  if any(known.get((entry['folder'], entry['file'])) == stage for entry in entries)]
-        numbers = {stage: index for index, stage in enumerate(stages, 1)}
-        documents, extra = [], len(stages)
-        for entry in sorted(entries, key=lambda e: (known.get((e['folder'], e['file'])) is None,
-                                                    NODE_ORDER.index(known[(e['folder'], e['file'])])
-                                                    if (e['folder'], e['file']) in known else 0,
-                                                    e['folder'] != '上下文', e['name'])):
-            stage = known.get((entry['folder'], entry['file']))
-            if stage is not None:
-                node, label = numbers[stage], NODE_LABELS[stage]
-            else:
-                extra += 1
-                node, label = extra, f'补充材料：{PurePosixPath(entry["file"]).stem}'
-            document_type = ('dialogue' if entry['folder'] == '上下文' else 'artifact') if stage else 'supplement'
-            documents.append({'kind': 'D' if entry['folder'] == '上下文' else 'A', 'node': node, 'label': label,
-                              'document_type': document_type,
-                              'name': entry['name'], 'text': entry['read']()})
-        samples.append(requirement_from_documents(requirement, documents))
+    samples, errors = [], []
+    for item in discover_inputs(path, lambda requirement: sample_id is None or requirement == sample_id):
+        if item.get('error'):
+            errors.append(f"{item['requirement']}：{item['error']}")
+            continue
+        stages, documents = item['stages'], []
+        extra = len(stages) + len(item['supplements'])
+        for number, group in enumerate(stages, 1):
+            for kind, entries in (('D', group['dialogues']), ('A', group['artifacts'])):
+                for index, entry in enumerate(entries):
+                    if index:
+                        extra += 1
+                    documents.append({'kind': kind, 'node': number, 'label': group['label'],
+                                      'document_type': 'dialogue' if kind == 'D' else 'artifact',
+                                      'group': extra if index else None,
+                                      'name': entry['name'], 'text': entry['text']})
+        for number, entry in enumerate(item['supplements'], len(stages) + 1):
+            documents.append({'kind': 'D' if entry['folder'] == '上下文' else 'A', 'node': number,
+                              'label': f'补充材料：{PurePosixPath(entry["file"]).stem}',
+                              'document_type': 'supplement', 'name': entry['name'], 'text': entry['text']})
+        samples.append(requirement_from_documents(item['requirement'], documents))
     if not samples:
-        raise ValueError('未找到官方格式的需求样本')
+        raise ValueError('未找到可识别的需求样本' + ('：' + '；'.join(errors) if errors else ''))
     return samples
 
 

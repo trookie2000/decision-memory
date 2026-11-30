@@ -132,6 +132,27 @@ def render_unavailable_stage_html(row, sample):
     return page(title, body, links=(('../../report.html', '← 作答结果'),), brand_target='../../report.html')
 
 
+BASIS = {'exact-filename': '标准文件名', 'filename-keyword': '文件名关键词', 'title-keyword': '文档标题',
+         'ambiguous-filename': '文件名同时指向多个阶段，未猜测', 'ambiguous-title': '标题同时指向多个阶段，未猜测',
+         'context-without-speaker-turns': '上下文目录但无发言人标记', 'unrecognized': '未识别阶段', 'empty': '空文件，未读入'}
+KIND = {'dialogue': '对话', 'artifact': '阶段产物', 'supplement': '补充材料（时间未知）', None: '未读入'}
+
+
+def discovery_rows(report):
+    """Rows of (requirement, file, kind, stage, basis) plus skipped requirements with reasons."""
+    discovery = report.get('input_discovery') or {}
+    rows, skipped = [], []
+    for item in discovery.get('requirements', []):
+        if item.get('error'):
+            skipped.append((item['requirement'], item['error']))
+        for record in item['files']:
+            rows.append((item['requirement'], record['file'].rsplit('/', 2)[-2] + '/' + record['file'].rsplit('/', 1)[-1]
+                         if '/' in record['file'] else record['file'],
+                         KIND.get(record.get('document_type'), '—') if 'document_type' in record else '—',
+                         record.get('stage') or '—', BASIS.get(record.get('basis'), '—')))
+    return rows, skipped
+
+
 def render_run_markdown(report):
     lines = ['# 运行记录', '', f'状态：`{report["status"]}`；输入范围：`{report["input_scope"]}`；模式：`{report["mode"]}`。', '',
              '本报告记录执行与用量，不自动评价自己答案的准确率。人工复核 pending，正式成绩未提供。', '']
@@ -149,6 +170,14 @@ def render_run_markdown(report):
     for row in report['records']:
         if row.get('error'):
             lines.extend([f'## {row["sample_id"]} · {row["status"]}', '', row['error'], ''])
+    rows, skipped = discovery_rows(report)
+    if skipped:
+        lines.extend(['## 未运行的需求', ''] + [f'- {name}：{reason}' for name, reason in skipped] + [''])
+    if rows:
+        lines.extend(['## 输入文件识别', '', '程序按文件名和标题识别阶段；识别不了的作为补充材料读入，不猜测先后。', '',
+                      '| 需求 | 文件 | 类型 | 阶段 | 依据 |', '| --- | --- | --- | --- | --- |'])
+        lines.extend('| ' + ' | '.join(str(cell).replace('|', '\\|') for cell in row) + ' |' for row in rows)
+        lines.append('')
     return '\n'.join(lines)
 
 
@@ -181,4 +210,14 @@ def render_run_html(report, *, sample_titles=None):
             f'<div><dt>知识条目</dt><dd>{item_count}</dd></div></dl>'
             + '<section class="section" id="answers"><header class="section-heading"><h2>阶段答卷</h2></header>'
             + '<ol class="stage-list">' + ''.join(rows) + '</ol></section>')
+    discovered, skipped = discovery_rows(report)
+    if skipped:
+        body += ('<section class="section" id="skipped"><header class="section-heading"><h2>未运行的需求</h2></header><ul>'
+                 + ''.join('<li>' + esc(name) + '：' + esc(reason) + '</li>' for name, reason in skipped) + '</ul></section>')
+    if discovered:
+        body += ('<section class="section" id="inputs"><header class="section-heading"><h2>输入文件识别</h2></header>'
+                 '<p>程序按文件名和标题识别阶段；识别不了的作为补充材料读入，不猜测先后。</p>'
+                 '<table><thead><tr><th>需求</th><th>文件</th><th>类型</th><th>阶段</th><th>依据</th></tr></thead><tbody>' +
+                 ''.join('<tr>' + ''.join('<td>' + esc(cell) + '</td>' for cell in row) + '</tr>' for row in discovered) +
+                 '</tbody></table></section>')
     return page('作答结果', body, links=(('#answers', '阶段答卷'),))

@@ -13,7 +13,7 @@ from .grounded import GroundedNeedsReview, extract_grounded
 from .pipeline import STAGE_MODES, extract, first_request
 from .requirements import RequirementSample, discover_requirements, load_requirement_manifest, read_requirement_manifest
 from .run_report import render_result_html, render_run_html, render_run_markdown, render_unavailable_stage_html, sample_title
-from .sources import discover_samples
+from .sources import STAGE_ORDER, discover_inputs, discover_samples, discovery_summary
 from .storage import save_result, validate_saved, write_json, write_text
 
 
@@ -38,6 +38,20 @@ def load_run_samples(*, dataset=None, manifest=None, scope='stage', sample_id=No
     if requirement_id:
         raise ValueError('stage scope 使用 sample-id')
     return discover_samples(Path(dataset), sample_id)
+
+
+def describe_run_inputs(*, dataset=None, scope='stage', sample_id=None, requirement_id=None):
+    """How each file of the selected requirements was recognized; None for manifest inputs."""
+    if not dataset:
+        return None
+
+    def selected(requirement):
+        if scope == 'requirement' or sample_id is None:
+            return requirement_id is None or requirement == requirement_id
+        return any(sample_id == f'{requirement}-{stage}' for stage in STAGE_ORDER)
+    summary = discovery_summary(discover_inputs(Path(dataset), selected))
+    summary['skipped_requirements'] = [item['requirement'] for item in summary['requirements'] if item.get('error')]
+    return summary
 
 
 def _totals(clients):
@@ -130,7 +144,7 @@ class ReceiptClient(ModelClient):
 
 
 def execute_run(samples, config, output, *, scope='stage', mode='grounded', max_http_attempts=32,
-                max_input_tokens=500_000, max_output_tokens=100_000, max_seconds=2700, progress=None):
+                max_input_tokens=500_000, max_output_tokens=100_000, max_seconds=2700, progress=None, input_discovery=None):
     samples, output = list(samples), Path(output)
     if progress is not None:
         progress.update('检查输入和配置', total=len(samples))
@@ -162,6 +176,7 @@ def execute_run(samples, config, output, *, scope='stage', mode='grounded', max_
               'requested_config': config.public(), 'effective_config': effective.public(),
               'implementation': implementation_signature(), 'transport_policy': 'no-auto-http-retry',
               'quality': {'human_review': 'pending', 'official_score': None, 'self_grading': False},
+              'input_discovery': input_discovery,
               'limits': {'max_http_attempts': max_http_attempts, 'known_input_tokens': max_input_tokens,
                          'known_output_tokens': max_output_tokens, 'sample_seconds': max_seconds},
               'records': [{'sample_id': s.sample_id, 'stage': s.stage, 'status': 'not_started',

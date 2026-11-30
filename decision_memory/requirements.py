@@ -5,8 +5,8 @@ import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .sources import (MAX_FILE_BYTES, STAGES, Sample, discover_samples, index_document,
-                      index_materials, list_requirement_files, read_text)
+from .sources import (MAX_FILE_BYTES, STAGES, Sample, build_stage_sample, discover_inputs, discover_samples,
+                      index_document, index_materials, list_requirement_files, read_text)
 
 MAX_NODES = 64
 MAX_REQUIREMENT_BYTES = 8_000_000
@@ -192,23 +192,23 @@ def load_requirement_manifest(path: Path) -> RequirementSample:
 
 
 def discover_requirements(path: Path, requirement_id: str | None = None, *, include_supplements=True) -> list[RequirementSample]:
+    """Recognized stages become ordered nodes; unplaced files are supplements with unknown time."""
     if requirement_id is not None:
         identifier(requirement_id, 'requirement_id')
-    grouped = {}
-    for sample in discover_samples(path, requirement_id=requirement_id):
-        name = sample.sample_id.removesuffix('-' + sample.stage)
-        grouped.setdefault(name, []).append((sample.stage, sample.stage, sample))
-    order = {stage: index for index, stage in enumerate(STAGES)}
-    extras = {name: [] for name in grouped}
-    if include_supplements:
-        known = {name: {file for _, _, sample in nodes for file in sample.file_hashes}
-                 for name, nodes in grouped.items()}
-        for entry in list_requirement_files(path, lambda name: name in grouped):
-            name = entry['requirement']
-            if entry['name'] not in known[name]:
-                extras[name].append(('D' if entry['folder'] == '上下文' else 'A', entry['name'], entry['read']()))
-    return [assemble_requirement(name, sorted(nodes, key=lambda node: order[node[1]]), extras[name])
-            for name, nodes in sorted(grouped.items())]
+    samples, errors = [], []
+    for item in discover_inputs(path, lambda name: requirement_id is None or name == requirement_id):
+        if item.get('error'):
+            errors.append(f"{item['requirement']}：{item['error']}")
+            continue
+        nodes = [(group['stage'], group['stage'],
+                  build_stage_sample(item['requirement'], group['stage'], group['dialogues'], group['artifacts']))
+                 for group in item['stages']]
+        extras = ([('D' if entry['folder'] == '上下文' else 'A', entry['name'], entry['text'])
+                   for entry in item['supplements']] if include_supplements else [])
+        samples.append(assemble_requirement(item['requirement'], nodes, extras))
+    if not samples:
+        raise ValueError('未找到可识别的需求样本' + ('：' + '；'.join(errors) if errors else ''))
+    return samples
 
 
 def primary_source(sample, source_id):
