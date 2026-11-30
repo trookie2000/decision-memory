@@ -15,7 +15,9 @@ from unittest.mock import patch
 from decision_memory.cli import main
 from decision_memory.client import Config, ModelClient, ModelOutputError
 from decision_memory.judge_run import execute_run, load_run_samples
-from decision_memory.storage import read_json
+from decision_memory.official_eval import load_predictions
+from decision_memory.storage import read_json, validate_saved
+from decision_memory.sources import index_materials
 from http_fixture import completion, model_server
 from test_grounded import context, proposed, reviewed
 
@@ -35,6 +37,133 @@ def dataset(path, count=2):
 class JudgeRunTests(unittest.TestCase):
     def config(self, endpoint, **kwargs):
         return Config(endpoint=endpoint, model='fixture', api_key_env='', retries=2, **kwargs)
+
+    def test_rule_draft_organizes_before_writing_and_validates_saved_answer(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package = root / 'input.zip'
+            dataset(package, count=1)
+            sample = load_run_samples(dataset=package)[0]
+            output = root / 'output'
+            with model_server([(200, completion(proposed())), (200, completion(reviewed()))]) as (url, requests):
+                report = execute_run([sample], self.config(url, grounded_strategy='rule-draft'), output,
+                                     max_http_attempts=2)
+            self.assertEqual(report['status'], 'completed')
+            result = read_json(output / 'samples/001/result.json')
+            validate_saved(result, sample)
+        self.assertEqual(len(requests), 2)
+        self.assertIn('先按同一规则组织证据', requests[0]['messages'][0]['content'])
+        draft_packet = json.loads(requests[0]['messages'][1]['content'])
+        self.assertTrue(draft_packet['draft_index']['sections'])
+        self.assertIn('conditions', draft_packet['draft_index']['cues'])
+        self.assertNotIn('先按同一规则组织证据', requests[1]['messages'][0]['content'])
+        self.assertIn('即使该前提已在另一条出现', requests[1]['messages'][0]['content'])
+        self.assertNotIn('EVAL_LABEL_SENTINEL', json.dumps(requests))
+
+    def test_stage_review_cli_binds_source_sections_in_two_calls(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package = root / 'input.zip'
+            dataset(package, count=1)
+            reply = reviewed()
+            reply['section_checks'] = [
+                {'section': 'S001', 'status': 'covered', 'item_indexes': [1], 'notes': 'Current dialogue.'},
+                {'section': 'S002', 'status': 'context', 'item_indexes': [], 'notes': 'Restated in dialogue.'},
+            ]
+            with model_server([(200, completion(proposed())), (200, completion(reply))]) as (url, requests):
+                config = root / 'model.toml'
+                config.write_text('[model]\nendpoint=' + json.dumps(url) +
+                                  '\nmodel="fixture"\napi_key_env=""\ngrounded_strategy="stage-review"\n')
+                output = root / 'output'
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(main(['run', '--dataset', str(package), '--scope', 'stage',
+                                           '--config', str(config), '--output', str(output),
+                                           '--max-http-attempts', '2']), 0)
+                    self.assertEqual(main(['validate', '--dataset', str(package), '--result',
+                                           str(output / 'samples/001/result.json')]), 0)
+            audit = read_json(output / 'samples/001/audit/stage-review.json')
+            self.assertEqual(audit['status'], 'complete')
+            self.assertEqual(audit['checks'][0]['published_item_indexes'], [1])
+            from decision_memory.storage import result_digest
+            result = read_json(output / 'samples/001/result.json')
+            self.assertEqual(result.pop('stage_review'), audit)
+            result['result_digest'] = result_digest(result)
+            with self.assertRaisesRegex(ValueError, '阶段复核'):
+                validate_saved(result, load_run_samples(dataset=package)[0])
+        self.assertEqual(len(requests), 2)
+        self.assertNotIn('section_checks', requests[0]['messages'][0]['content'])
+        self.assertIn('section_checks', requests[1]['messages'][0]['content'])
+        self.assertIn('stage_review_sections', requests[1]['messages'][1]['content'])
+        self.assertNotIn('EVAL_LABEL_SENTINEL', json.dumps(requests))
+
+    def test_stage_review_preflight_includes_the_minimum_draft(self):
+        from decision_memory.grounded import REVIEW, source_packet
+        from decision_memory.stage_review import INSTRUCTIONS, review_sections, section_packet
+
+        sample = context()
+        minimum_without_draft = len(REVIEW + INSTRUCTIONS + source_packet(sample)
+                                    + section_packet(review_sections(sample)))
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'out'
+            with model_server([(200, completion(proposed()))]) as (url, requests):
+                config = self.config(url, grounded_strategy='stage-review', max_input_chars=minimum_without_draft)
+                with self.assertRaisesRegex(ValueError, '最小阶段复核'):
+                    execute_run([sample], config, output)
+            self.assertEqual(requests, [])
+            self.assertFalse(output.exists())
+
+    def test_stage_review_checks_qualified_evidence_even_if_draft_already_cites_it(self):
+        sample = index_materials(
+            '用户：旧额度已撤回，只对创建入口检查。',
+            '仅当网关状态成功且正文为 ready 时启动。\n'
+            'RC 对照读回成功，普通样本为 12 字节。\n'
+            '仓库位置见章节二。',
+            'design', 'X', 'dialogue.md', 'artifact.md',
+        )
+        draft = {'items': [{'kind': 'constraint',
+                            'conclusion': {'text': '网关状态成功时启动。', 'evidence': ['A00001']},
+                            'reason': {'text': '未说明', 'evidence': []},
+                            'boundary': {'text': '未说明', 'evidence': []}}], 'open_questions': []}
+        revised = {'items': [{**draft['items'][0],
+                              'conclusion': {'text': sample.catalog['A00001'].text, 'evidence': ['A00001']}}],
+                   'open_questions': []}
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'out'
+            with model_server([(200, completion(draft)), (200, completion(reviewed(revised)))]) as (url, requests):
+                report = execute_run([sample], self.config(url), output, max_http_attempts=2)
+            self.assertEqual(report['status'], 'completed')
+            result = read_json(output / 'samples/001/result.json')
+            self.assertEqual(result['items'][0]['conclusion']['text'], sample.catalog['A00001'].text)
+        self.assertEqual(len(requests), 2)
+        self.assertNotIn('coverage_review', requests[0]['messages'][1]['content'])
+        second = requests[1]['messages']
+        self.assertIn('coverage_review', second[0]['content'])
+        payload = json.JSONDecoder().raw_decode(second[1]['content'].split('\nreview_hints ', 1)[1])[0]['coverage_review']
+        self.assertIn('A00001', payload['conditions'])
+        self.assertIn('D00001', payload['revisions'])
+        self.assertIn('A00002', payload['verification'])
+        self.assertNotIn('A00003', str(payload))
+
+    def test_stage_accepts_capacity_written_without_a_space_in_its_source(self):
+        sample = index_materials('User: 归档大小超过80MB时拒绝上传。', '超过容量上限时拒绝上传。',
+                                 'design', 'REQ-ARCHIVE', 'context.md', 'design.md')
+        missing = {'text': '未说明', 'evidence': []}
+        draft = {'items': [{'conclusion': {'text': '归档大于 80 MB 时拒绝上传。', 'evidence': ['D00001']},
+                            'reason': missing, 'boundary': missing}], 'open_questions': []}
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'out'
+            with model_server([(200, completion(draft)), (200, completion(reviewed(draft)))]) as (url, requests):
+                report = execute_run([sample], self.config(url), output, scope='stage', max_http_attempts=2)
+            self.assertEqual(report['status'], 'completed', report['records'])
+            result = read_json(output / 'samples/001/result.json')
+            validate_saved(result, sample)
+            proof = result['grounding_proof']['literal_bindings']['atoms']['fields'][0]
+            self.assertEqual(proof['bindings'], [{'text': '80 MB', 'keys': ['byte-size:80000000'],
+                                                  'source_ids': ['D00001']}])
+            review_request = requests[1]['messages'][1]['content']
+            hints = json.JSONDecoder().raw_decode(review_request.split('\nreview_hints ', 1)[1])[0]
+            self.assertEqual(hints['fields'][0]['missing_atoms'], [])
+        self.assertEqual(len(requests), 2)
 
     def test_witness_review_sends_candidates_only_to_second_request(self):
         sample = context()
@@ -308,6 +437,7 @@ class JudgeRunTests(unittest.TestCase):
 
     def test_missing_literal_without_linked_evidence_saves_the_original_without_rewriting(self):
         draft = proposed()
+        draft['items'] = draft['items'][:1]
         invalid = reviewed(draft)
         invalid['items'][0]['conclusion']['text'] += ' 必须保留 97 小时。'
         with tempfile.TemporaryDirectory() as temporary:
@@ -316,8 +446,196 @@ class JudgeRunTests(unittest.TestCase):
                 report = execute_run([context()], self.config(url), root / 'out', scope='stage', max_http_attempts=3)
             audit = root / 'out/samples/001/audit'
             self.assertEqual(read_json(audit / 'draft.json')['payload'], invalid)
-        self.assertEqual(report['status'], 'failed')
+            result = read_json(root / 'out/samples/001/result.json')
+            self.assertEqual(result['items'], [])
+            self.assertEqual(result['publication_review']['items_to_review'][0]['index'], 1)
+            validate_saved(result, context())
+        self.assertEqual(report['status'], 'completed_with_review')
+        self.assertEqual(report['published'], 1)
+        self.assertEqual(report['failed'], 0)
         self.assertEqual(len(requests), 2)
+
+    def test_one_unsupported_item_does_not_hide_verified_conclusions(self):
+        draft = proposed()
+        draft['items'] = draft['items'][:1]
+        invalid = reviewed(draft)
+        rejected = {**invalid['items'][0], 'conclusion': {
+            'text': '归档方案绝不会丢数据。', 'evidence': ['D00002']}}
+        invalid['items'].append(rejected)
+        invalid['field_checks'].extend([
+            {**row, 'item_index': 2, 'status': 'unsupported' if row['field'] == 'conclusion' else row['status']}
+            for row in invalid['field_checks']])
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'out'
+            with model_server([(200, completion(p)) for p in (draft, invalid)]) as (url, requests):
+                report = execute_run([context()], self.config(url), output, scope='stage', max_http_attempts=2)
+            self.assertEqual(report['status'], 'completed_with_review')
+            self.assertEqual(report['review_pending'], 1)
+            self.assertEqual(report['records'][0]['status'], 'published_with_review')
+            result = read_json(output / 'samples/001/result.json')
+            validate_saved(result, context())
+            self.assertEqual([it['conclusion']['text'] for it in result['items']], [draft['items'][0]['conclusion']['text']])
+            self.assertEqual(result['publication_review']['published_item_indexes'], [1])
+            self.assertEqual(result['publication_review']['items_to_review'][0]['index'], 2)
+            self.assertEqual(load_predictions(output), [result])
+        self.assertEqual(len(requests), 2)
+
+    def test_recovery_uses_the_review_that_kept_unsupported_markers(self):
+        initial = reviewed()
+        initial['open_questions'][0]['evidence'] = ['D99999']
+        initial['field_checks'][3]['status'] = 'unsupported'
+        repaired = reviewed()
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'out'
+            with model_server([(200, completion(p)) for p in (proposed(), initial, repaired)]) as (url, requests):
+                report = execute_run([context()], self.config(url), output, scope='stage', max_http_attempts=3)
+            result = read_json(output / 'samples/001/result.json')
+            validate_saved(result, context())
+            self.assertEqual(result['publication_review']['published_item_indexes'], [1])
+            self.assertEqual(result['publication_review']['questions_to_review'][0]['index'], 1)
+            self.assertEqual([item['conclusion']['text'] for item in result['items']],
+                             [initial['items'][0]['conclusion']['text']])
+        self.assertEqual((report['published'], report['review_pending'], report['failed']), (1, 1, 0))
+        self.assertEqual(len(requests), 3)
+
+    def test_repair_cannot_move_a_pending_marker_to_a_different_claim(self):
+        initial = reviewed()
+        initial['field_checks'][0]['status'] = 'unsupported'
+        initial['open_questions'][0]['evidence'] = ['D99999']
+        original = proposed()
+        repaired = reviewed({**original, 'items': original['items'][::-1]})
+        repaired['field_checks'][0]['status'] = 'unsupported'
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'out'
+            with model_server([(200, completion(p)) for p in (original, initial, repaired)]) as (url, _):
+                report = execute_run([context()], self.config(url), output, scope='stage')
+            result = read_json(output / 'samples/001/result.json')
+            self.assertEqual(result['publication_review']['published_item_indexes'], [2])
+            self.assertEqual(result['items'][0]['conclusion']['text'], original['items'][1]['conclusion']['text'])
+            self.assertEqual(report['status'], 'completed_with_review')
+
+    def test_malformed_unsupported_check_is_not_silently_discarded(self):
+        initial = reviewed()
+        initial['field_checks'].append({'item_index': '1', 'field': 'conclusion', 'status': 'unsupported',
+                                        'notes': '这项未获支持。'})
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'out'
+            with model_server([(200, completion(p)) for p in (proposed(), initial, reviewed())]) as (url, _):
+                report = execute_run([context()], self.config(url), output, scope='stage')
+            result = read_json(output / 'samples/001/result.json')
+            self.assertEqual(result['publication_review']['published_item_indexes'], [2])
+            self.assertEqual(report['status'], 'completed_with_review')
+
+    def test_prior_review_survives_a_budgeted_or_malformed_repair(self):
+        initial = reviewed()
+        initial['items'][1]['conclusion']['evidence'] = ['D99999']
+        for budget in (2, 3):
+            with self.subTest(budget=budget), tempfile.TemporaryDirectory() as temporary:
+                output = Path(temporary) / 'out'
+                responses = [(200, completion(p)) for p in (proposed(), initial, '{')]
+                with model_server(responses[:budget]) as (url, requests):
+                    report = execute_run([context()], self.config(url), output, scope='stage', max_http_attempts=budget)
+                self.assertEqual(report['status'], 'completed_with_review')
+                self.assertEqual(len(requests), budget)
+                result = read_json(output / 'samples/001/result.json')
+                self.assertEqual(result['publication_review']['published_item_indexes'], [1])
+
+    def test_prior_review_survives_a_json_repair_without_review_fields(self):
+        initial = reviewed()
+        initial['items'][1]['conclusion']['evidence'] = ['D99999']
+        malformed = {'response-format': 'json'}
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'out'
+            with model_server([(200, completion(p)) for p in (proposed(), initial, malformed)]) as (url, requests):
+                report = execute_run([context()], self.config(url), output, scope='stage')
+            self.assertEqual(report['status'], 'completed_with_review')
+            result = read_json(output / 'samples/001/result.json')
+            validate_saved(result, context())
+            self.assertEqual(result['publication_review']['published_item_indexes'], [1])
+            recovered = read_json(output / 'samples/001/audit/state.json')['steps'][-1]
+            self.assertEqual(recovered['publication_response_file'], '02-review-1.json')
+        self.assertEqual(len(requests), 3)
+
+    def test_invalid_json_shape_cannot_erase_a_new_unsupported_marker(self):
+        for prior_marker in (False, True):
+            with self.subTest(prior_marker=prior_marker), tempfile.TemporaryDirectory() as temporary:
+                initial = reviewed()
+                initial['items'][1]['conclusion']['evidence'] = ['D99999']
+                if prior_marker:
+                    initial['field_checks'][3]['status'] = 'unsupported'
+                malformed = {'field_checks': [{**initial['field_checks'][0], 'status': 'unsupported'}]}
+                output = Path(temporary) / 'out'
+                with model_server([(200, completion(p)) for p in (proposed(), initial, malformed)]) as (url, requests):
+                    report = execute_run([context()], self.config(url), output, scope='stage')
+                self.assertEqual(report['published'], 0)
+                self.assertFalse((output / 'samples/001/result.json').exists())
+                self.assertEqual(len(requests), 3)
+
+    def test_invalid_singleton_check_cannot_erase_explicit_unsupported_marker(self):
+        initial = reviewed()
+        initial['items'][1]['conclusion']['evidence'] = ['D99999']
+        malformed = {'field_checks': {**initial['field_checks'][0], 'status': 'unsupported'}}
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'out'
+            with model_server([(200, completion(p)) for p in (proposed(), initial, malformed)]) as (url, requests):
+                report = execute_run([context()], self.config(url), output, scope='stage')
+            self.assertEqual(report['published'], 0)
+            self.assertFalse((output / 'samples/001/result.json').exists())
+        self.assertEqual(len(requests), 3)
+
+    def test_invalid_mixed_envelope_cannot_erase_nested_unsupported_marker(self):
+        initial = reviewed()
+        initial['items'][1]['conclusion']['evidence'] = ['D99999']
+        malformed = reviewed()
+        malformed['response'] = {'field_checks': [{**malformed['field_checks'][0], 'status': 'unsupported'}]}
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'out'
+            with model_server([(200, completion(p)) for p in (proposed(), initial, malformed)]) as (url, requests):
+                report = execute_run([context()], self.config(url), output, scope='stage')
+            self.assertEqual(report['published'], 0)
+            self.assertFalse((output / 'samples/001/result.json').exists())
+            self.assertEqual(len(requests), 3)
+
+    def test_rejected_literal_repair_cannot_erase_raw_unsupported_marker(self):
+        sample = index_materials(
+            'Assistant: The contractor access card proposal locks after 36 hours of inactivity.\n'
+            'User: Contractor access cards now lock after 18 hours of inactivity. Replace the draft threshold.\n'
+            'User: Camera archives lock after 36 hours of inactivity.',
+            'Contractor access cards lock after 18 hours of inactivity.',
+            'design', 'FAKE', 'dialogue.md', 'artifact.md')
+        unknown = {'text': '未说明', 'evidence': []}
+        draft = {'open_questions': [], 'items': [
+            {'conclusion': {'text': '摄像归档闲置 36 小时后锁定。', 'evidence': ['D00003']},
+             'reason': unknown, 'boundary': unknown},
+            {'kind': 'correction', 'conclusion': {'text': '外包门禁卡闲置 18 小时后锁定。', 'evidence': ['D00002']},
+             'reason': unknown, 'boundary': {'text': '旧草案中的 36 小时只说明此前的门槛。', 'evidence': ['D00001']}},
+        ]}
+        initial = reviewed(draft)
+        initial['items'][1]['conclusion']['text'] = '外包门禁卡闲置锁定的时限从 36 小时调整到 18 小时。'
+        malformed = {'field_checks': [{**initial['field_checks'][0], 'status': 'unsupported'}]}
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'out'
+            with model_server([(200, completion(p)) for p in (draft, initial, malformed)]) as (url, requests):
+                report = execute_run([sample], self.config(url), output, scope='stage')
+            self.assertEqual(report['published'], 0)
+            self.assertFalse((output / 'samples/001/result.json').exists())
+        self.assertEqual(len(requests), 3)
+        self.assertIn('repair_source_hints ', requests[2]['messages'][1]['content'])
+
+    def test_rejected_repair_preserves_new_unsupported_marker_for_an_unchanged_statement(self):
+        initial = reviewed()
+        initial['field_checks'][3]['status'] = 'unsupported'
+        initial['open_questions'][0]['evidence'] = ['D99999']
+        repaired = reviewed()
+        repaired['field_checks'][0]['status'] = 'unsupported'
+        self.assertEqual(initial['items'], repaired['items'])
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'out'
+            with model_server([(200, completion(p)) for p in (proposed(), initial, repaired)]) as (url, requests):
+                report = execute_run([context()], self.config(url), output, scope='stage')
+            self.assertEqual(report['published'], 0)
+            self.assertFalse((output / 'samples/001/result.json').exists())
+        self.assertEqual(len(requests), 3)
 
     def test_custom_mytoken_headers_reach_wire_and_never_enter_receipts(self):
         headers = []
@@ -346,6 +664,8 @@ class JudgeRunTests(unittest.TestCase):
             self.assertEqual([r['status'] for r in report['records']], ['failed', 'success'])
             self.assertEqual(report['metrics']['http_attempts'], 3)
             self.assertTrue((root / 'out/report.html').exists())
+            self.assertTrue(report['records'][0]['report_available'])
+            self.assertIn('未形成可核验的结论', (root / 'out/samples/001/result.html').read_text())
 
     def test_unknown_transport_stops_queue_and_uses_no_http_retry(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -5,6 +5,7 @@ import json
 import sys
 import subprocess
 import zipfile
+from contextlib import nullcontext
 from pathlib import Path
 
 from .client import Config, ModelClient, ModelError
@@ -87,7 +88,7 @@ def parser():
     refs.add_argument('--output', type=Path)
     official_score = official_commands.add_parser('score', help='用评分模型给一批提取结果打分')
     official_score.add_argument('--dataset', required=True, type=Path)
-    official_score.add_argument('--predictions', required=True, type=Path, help='batch 输出目录')
+    official_score.add_argument('--predictions', required=True, type=Path, help='已完成的 run 输出目录或 batch 输出目录')
     official_score.add_argument('--config', required=True, type=Path, help='评分模型配置')
     official_score.add_argument('--scope', choices=('requirement', 'stage'), default='requirement')
     official_score.add_argument('--output', required=True, type=Path, help='新的评分输出目录')
@@ -495,12 +496,19 @@ def batch_extract(args):
 def run(args):
     if args.command == 'run':
         from .judge_run import execute_run, load_run_samples
-        samples = load_run_samples(dataset=args.dataset, manifest=args.manifest, scope=args.scope,
-                                   sample_id=args.sample_id, requirement_id=args.requirement_id)
-        report = execute_run(samples, Config.load(args.config), args.output, scope=args.scope, mode=args.mode,
-                             max_http_attempts=args.max_http_attempts)
+        from .run_progress import TerminalRunProgress
+        terminal = TerminalRunProgress(sys.stderr, args.scope) if sys.stderr.isatty() else nullcontext()
+        with terminal as progress:
+            samples = load_run_samples(dataset=args.dataset, manifest=args.manifest, scope=args.scope,
+                                       sample_id=args.sample_id, requirement_id=args.requirement_id)
+            report = execute_run(samples, Config.load(args.config), args.output, scope=args.scope, mode=args.mode,
+                                 max_http_attempts=args.max_http_attempts, progress=progress)
+            if progress is not None:
+                progress.finish(report['status'], report.get('stop_reason'))
         return {'output': str(args.output), 'status': report['status'], 'succeeded': report['succeeded'],
-                'failed': report['failed'], 'metrics': report['metrics'], 'quality': report['quality']}, (0 if report['status'] == 'completed' else 2)
+                'published': report['published'], 'review_pending': report['review_pending'], 'failed': report['failed'],
+                'metrics': report['metrics'], 'quality': report['quality']}, (
+                    0 if report['status'] in ('completed', 'completed_with_review') else 2)
     if args.command == 'field':
         return run_field(args)
     if args.command == 'requirement':
@@ -601,3 +609,7 @@ def main(argv=None):
     except (ValueError, OSError, ModelError, TransportError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
         print('错误 ' + str(error), file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        if args.command == 'run' and sys.stderr.isatty():
+            return 130
+        raise

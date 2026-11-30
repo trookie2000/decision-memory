@@ -1,66 +1,143 @@
-"""Offline, escaped reports. Rendering never invokes a model or reads gold."""
+"""Offline answer pages and run diagnostics."""
 import html
 import json
+
+from .report_theme import STYLES
+from .sources import NODE_LABELS
+
+
+STATUS_LABELS = {
+    'completed': ('作答完成', 'good'), 'completed_with_review': ('作答完成', 'good'),
+    'success': ('已作答', 'good'), 'published_with_review': ('已作答', 'good'),
+    'running': ('运行中', 'wait'), 'not_started': ('等待运行', 'idle'),
+    'partial': ('部分完成', 'wait'), 'unknown': ('执行状态待确认', 'wait'),
+    'needs_review': ('无可核验结论', 'wait'), 'not_completed': ('未完成', 'wait'),
+    'failed': ('运行失败', 'error'), 'budget_exhausted': ('达到运行预算', 'wait'),
+    'interrupted': ('运行中断', 'error'),
+}
+PUBLISHED_STATUSES = ('success', 'published_with_review')
+ROLE_LABELS = {'user': '用户', 'agent': '助手', 'participant': '参与者', 'artifact': '阶段产物'}
 
 
 def esc(value):
     return html.escape(str(value), quote=True)
 
 
-def page(title, body):
-    return ('<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
-            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+def sample_title(sample):
+    """Use the title of the actual stage artifact as a display label."""
+    for source in sample.catalog.values():
+        if source.document_type == 'artifact' and source.text.startswith('# '):
+            if title := source.text[2:].strip():
+                return title
+    return ''
+
+
+def page(title, body, *, links=(), brand_target='#top'):
+    navigation = ''.join(f'<a href="{esc(href)}">{esc(label)}</a>' for href, label in links)
+    return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
             '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">'
-            '<title>' + esc(title) + '</title><style>'
-            'body{font:16px/1.65 system-ui,sans-serif;margin:32px auto;max-width:1150px;padding:0 20px;color:#182333}'
-            'h1,h2,h3{line-height:1.35}a{color:#2459b5}pre,blockquote{white-space:pre-wrap;overflow-wrap:anywhere}'
-            'pre,blockquote,article{background:#f4f6fa;padding:16px;border-radius:8px}article{margin:20px 0}'
-            'table{border-collapse:collapse;width:100%}td,th{padding:9px;border:1px solid #d7dfe8;text-align:left}'
-            'small{color:#536278}.muted{color:#536278}summary{cursor:pointer}details:target{background:#fff4cc}'
-            '@media print{body{margin:0;max-width:none}details{display:block}a{color:inherit}}'
-            '</style><body><h1>' + esc(title) + '</h1>' + body + '</body></html>')
+            f'<title>{esc(title)} · Decision Memory</title><style>{STYLES}</style></head><body>'
+            '<header class="masthead"><div class="masthead-inner">'
+            f'<a class="brand" href="{esc(brand_target)}">Decision Memory</a>'
+            f'<nav aria-label="页面导航">{navigation}</nav></div></header>'
+            f'<main class="shell" id="top">{body}</main></body></html>')
+
+
+def _stage_name(stage):
+    return '完整需求' if stage == 'requirement' else NODE_LABELS.get(stage, stage or '阶段')
+
+
+def _status(value):
+    label, tone = STATUS_LABELS.get(value, (value, 'idle'))
+    return f'<span class="status status-{tone}">{esc(label)}</span>'
+
+
+def _citations(field, catalog, anchors):
+    citations = []
+    for ref in field['evidence']:
+        source_id = ref['source_id']
+        labels = []
+        if role := catalog[source_id].role:
+            labels.append(ROLE_LABELS.get(role, role))
+        if source_id in field.get('evidence_context', {}).get('added_source_ids', []):
+            labels.append('程序补充的流程标题')
+        if source_id in field.get('evidence_retrieval', {}).get('added_source_ids', []):
+            labels.append('程序检索补充引文')
+        if source_id == field.get('evidence_reference', {}).get('source_id'):
+            labels.append('程序补充的规范引用')
+        if source_id == field.get('evidence_title', {}).get('source_id'):
+            labels.append('程序补充的产物标题')
+        if source_id == field.get('evidence_linked_turn', {}).get('source_id'):
+            labels.append('程序补充的同轮原文')
+        location = ' · '.join([str(ref['file']), f'第 {ref["line"]} 行', *labels])
+        anchor = anchors.pop(source_id, None)
+        quote_id = f' id="{anchor}"' if anchor else ''
+        citations.append('<details class="citation"><summary>'
+                         f'<span class="source-id">{esc(source_id)}</span> · 第 {esc(ref["line"])} 行</summary>'
+                         f'<div class="quote"><p class="quote-location">{esc(location)}</p>'
+                         f'<blockquote{quote_id}>{esc(ref["quote"])}</blockquote></div></details>')
+    return '<div class="citations">' + ''.join(citations) + '</div>' if citations else ''
+
+
+def _entry(item, index, catalog, anchors):
+    conclusion = item['conclusion']
+    sources = _citations(conclusion, catalog, anchors)
+    fields = []
+    for name, label in (('reason', '理由'), ('boundary', '适用边界')):
+        field = item[name]
+        if name == 'boundary' and field['text'] == '未说明':
+            continue
+        style = ' class="unstated"' if field['text'] == '未说明' else ''
+        citations = _citations(field, catalog, anchors)
+        fields.append(f'<div><h3>{label}</h3><p{style}>{esc(field["text"])}</p>{citations}</div>')
+    return (f'<article class="entry" id="item-{index}"><p class="item-id"><code>{esc(item["id"])}</code> · 结论</p>'
+            f'<h2>{esc(conclusion["text"])}</h2>{sources}'
+            f'<div class="field-grid">{"".join(fields)}</div></article>')
 
 
 def render_result_html(result, sample):
     source_anchors = {key: f'source-{index}' for index, key in enumerate(sample.catalog, 1)}
-    body = ('<p>输入范围：' + esc(result.get('input_scope', result.get('scope', 'stage'))) +
-            '；模式：' + esc(result['mode']) + '。引用位置已离线校验；语义质量仍待独立评审。'
-            '人工确认：pending；正式成绩：未提供。</p>')
-    for item in result['items']:
-        body += '<article><h2>' + esc(item['id']) + '</h2>'
-        for name, title in (('conclusion', '结论'), ('reason', '理由'), ('boundary', '适用边界')):
-            field = item[name]
-            body += '<h3>' + title + '</h3><p>' + esc(field['text']) + '</p>'
-            for ref in field['evidence']:
-                label = ' · 程序补充的流程标题' if ref['source_id'] in field.get('evidence_context', {}).get('added_source_ids', []) else ''
-                if ref['source_id'] in field.get('evidence_retrieval', {}).get('added_source_ids', []):
-                    label += ' · 程序检索补充引文'
-                body += ('<p><a href="#' + source_anchors[ref['source_id']] + '">' + esc(ref['source_id']) +
-                         '</a> · ' + esc(ref['file']) + ' 第 ' + esc(ref['line']) + ' 行' + label + '</p><blockquote>' +
-                         esc(ref['quote']) + '</blockquote>')
-        body += '</article>'
-    body += '<h2>待确认事项</h2>'
-    for question in result['open_questions']:
-        body += '<article><p>' + esc(question['text']) + '</p>'
-        for ref in question['evidence']:
-            body += '<a href="#' + source_anchors[ref['source_id']] + '">' + esc(ref['source_id']) + '</a> '
-            if ref['source_id'] in question.get('evidence_context', {}).get('added_source_ids', []):
-                body += '<small>程序补充的流程标题</small>'
-            body += '<blockquote>' + esc(ref['quote']) + '</blockquote>'
-        body += '</article>'
-    body += '<h2>原文位置</h2><p>包含本次明确提供的所有原文行；未加载其他阶段或评测标注。</p>'
-    for key, source in sample.catalog.items():
-        body += ('<details id="' + source_anchors[key] + '"><summary>' + esc(key) + ' · ' + esc(source.file) +
-                 ' 第 ' + esc(source.line) + ' 行 · ' + esc(source.role) + '</summary><pre>' +
-                 esc(source.text) + '</pre></details>')
-    body += '<h2>实际运行用量</h2><pre>' + esc(json.dumps(result['metrics'], ensure_ascii=False, indent=2)) + '</pre>'
-    return page('知识提取结果 · ' + result['sample_id'], body)
+    items = result['items']
+    stage = _stage_name(result.get('stage', sample.stage))
+    title = sample_title(sample) or result['sample_id']
+    hero = (f'<header class="hero answer-hero"><span class="stage-label">{esc(stage)}答卷</span>'
+            f'<h1>{esc(title)}</h1><div class="answer-meta"><strong>{len(items)} 条知识</strong>'
+            f'<code class="sample-id">{esc(result["sample_id"])}</code></div></header>')
+    directory = []
+    entries = []
+    for index, item in enumerate(items, 1):
+        directory.append(f'<li><a href="#item-{index}"><code>{esc(item["id"])}</code> '
+                         f'<span>{esc(item["conclusion"]["text"])}</span></a></li>')
+        entries.append(_entry(item, index, sample.catalog, source_anchors))
+    body = hero
+    if entries:
+        body += ('<div class="answer-layout"><details class="directory" open><summary>条目目录</summary><ul>'
+                 + ''.join(directory) + '</ul></details><section class="entry-list" aria-label="知识条目">'
+                 + ''.join(entries) + '</section></div>')
+    else:
+        body += '<p class="entry">本阶段没有可核验的结论。</p>'
+    return page(title, body, links=(('../../report.html', '← 作答结果'),),
+                brand_target='../../report.html')
+
+
+def render_unavailable_stage_html(row, sample):
+    title = sample_title(sample) or sample.sample_id
+    stage = _stage_name(row.get('stage', sample.stage))
+    diagnostic = f'<p class="row-error">{esc(row["error"])}</p>' if row.get('error') and row['status'] != 'needs_review' else ''
+    body = (f'<header class="hero answer-hero"><span class="stage-label">{esc(stage)}</span>'
+            f'<h1>{esc(title)}</h1><div class="answer-meta">{_status(row["status"])}'
+            f'<code class="sample-id">{esc(sample.sample_id)}</code></div></header>'
+            '<section class="entry"><h2>未形成可核验的结论</h2>' + diagnostic + '</section>')
+    return page(title, body, links=(('../../report.html', '← 作答结果'),), brand_target='../../report.html')
 
 
 def render_run_markdown(report):
-    lines = ['# 评委运行报告', '', f'状态：`{report["status"]}`；输入范围：`{report["input_scope"]}`；模式：`{report["mode"]}`。', '',
-             '本报告记录执行与用量，不自动评价自己答案的准确率。人工复核 pending，正式成绩未提供。', '',
-             '| 样本 | 状态 | 条目 | HTTP 次数 | 耗时（秒） |', '| --- | --- | ---: | ---: | ---: |']
+    lines = ['# 运行记录', '', f'状态：`{report["status"]}`；输入范围：`{report["input_scope"]}`；模式：`{report["mode"]}`。', '',
+             '本报告记录执行与用量，不自动评价自己答案的准确率。人工复核 pending，正式成绩未提供。', '']
+    if review_count := report.get('review_pending'):
+        lines.extend([f'{report["published"]} 个阶段已出卷，其中 {review_count} 个阶段待复核。', ''])
+    lines.extend(['| 样本 | 状态 | 条目 | HTTP 次数 | 耗时（秒） |', '| --- | --- | ---: | ---: | ---: |'])
     for row in report['records']:
         label = row['sample_id'].replace('|', '\\|').replace('\n', ' ')
         metrics = row.get('metrics') or {}
@@ -75,17 +152,33 @@ def render_run_markdown(report):
     return '\n'.join(lines)
 
 
-def render_run_html(report):
-    body = ('<p>状态：' + esc(report['status']) + '；输入范围：' + esc(report['input_scope']) +
-            '；模式：' + esc(report['mode']) + '。</p><p>此页只汇总执行和用量。人工复核 pending，正式成绩未提供。'
-            '未提供完整用量或单价时金额为 null。可用浏览器打印保存 PDF。</p>'
-            '<table><thead><tr><th>样本</th><th>状态</th><th>条目</th><th>耗时（秒）</th><th>结果</th></tr></thead><tbody>')
-    for index, row in enumerate(report['records'], 1):
-        link = '<a href="samples/' + f'{index:03d}' + '/result.html">查看条目和来源</a>' if row['status'] == 'success' else '未发布'
-        body += ('<tr><td>' + esc(row['sample_id']) + '</td><td>' + esc(row['status']) + '</td><td>' +
-                 esc(row.get('items', '—')) + '</td><td>' + esc(row.get('wall_seconds', '—')) + '</td><td>' + link + '</td></tr>')
-    body += '</tbody></table><h2>总用量</h2><pre>' + esc(json.dumps(report['metrics'], ensure_ascii=False, indent=2)) + '</pre>'
-    for row in report['records']:
-        if row.get('error'):
-            body += '<h2>' + esc(row['sample_id']) + '</h2><pre>' + esc(row['error']) + '</pre>'
-    return page('评委运行报告', body)
+def render_run_html(report, *, sample_titles=None):
+    records = report['records']
+    titles = sample_titles or {}
+    rows = []
+    for index, row in enumerate(records, 1):
+        sample_id, status = row['sample_id'], row['status']
+        title = titles.get(sample_id) or sample_id
+        identifier = f'<code class="sample-id">{esc(sample_id)}</code>' if title != sample_id else ''
+        is_published = status in PUBLISHED_STATUSES
+        link = ''
+        if is_published or row.get('report_available'):
+            label = '查看答卷' if is_published else '查看结论状态'
+            link = (f'<a class="stage-link" href="samples/{index:03d}/result.html">'
+                    f'{label} <span aria-hidden="true">↗</span></a>')
+        error = ''
+        if not is_published and status != 'needs_review' and row.get('error'):
+            error = f'<p class="row-error">{esc(row["error"])}</p>'
+        items = f'<span>{row["items"]} 条</span>' if type(row.get('items')) is int else ''
+        rows.append(f'<li class="stage-row"><div><span class="stage-label">{esc(_stage_name(row.get("stage")))}</span>'
+                    f'<h3>{esc(title)}</h3>{identifier}</div><div class="row-meta">{_status(status)}{items}</div>'
+                    f'{link}{error}</li>')
+    published = [row for row in records if row['status'] in PUBLISHED_STATUSES]
+    item_count = sum(row.get('items', 0) for row in published)
+    body = ('<header class="hero"><div class="hero-head"><h1>作答结果</h1>'
+            f'{_status(report["status"])}</div></header>'
+            f'<dl class="stats"><div><dt>已生成答卷</dt><dd>{len(published)} / {len(records)}</dd></div>'
+            f'<div><dt>知识条目</dt><dd>{item_count}</dd></div></dl>'
+            + '<section class="section" id="answers"><header class="section-heading"><h2>阶段答卷</h2></header>'
+            + '<ol class="stage-list">' + ''.join(rows) + '</ol></section>')
+    return page('作答结果', body, links=(('#answers', '阶段答卷'),))

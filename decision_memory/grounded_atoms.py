@@ -30,6 +30,22 @@ ENGLISH_VALUE = (rf"(?:{'|'.join(ENGLISH_TENS)})(?:[- \t]+(?:{'|'.join(tuple(ENG
 CHINESE_VALUE = r'[一二三四五六七八九]?十[一二三四五六七八九]?|[零〇一二两三四五六七八九]'
 ARABIC_VALUE = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?'
 ENGLISH_DURATION_UNIT = r'milliseconds?|seconds?|minutes?|hours?|(?:calendar[- \t]+)?days?|weeks?'
+BYTE_MULTIPLIERS = {'B': 1, '字节': 1, 'kB': 1000,
+                    **{prefix + 'B': 1000 ** power for power, prefix in enumerate('KMGTPE', 1)},
+                    **{prefix + 'iB': 1024 ** power for power, prefix in enumerate('KMGTPE', 1)}}
+HORIZONTAL_SPACE = r'[^\S\r\n]'
+RATE_TIME = rf'(?:{ARABIC_VALUE}{HORIZONTAL_SPACE}*)?(?i:{FULL_UNITS}|工作日|自然日|周)(?![A-Za-z0-9_])'
+BYTE_AMOUNT = re.compile(
+    rf'(?<![A-Za-z0-9_.\\$@#])(?<!\d,)(?P<amount>{ARABIC_VALUE}){HORIZONTAL_SPACE}*'
+    r'(?P<unit>[KMGTPE]iB|[kKMGTPE]B|B|字节)(?![A-Za-z0-9_]|[.-][A-Za-z0-9_]'
+    rf'|{HORIZONTAL_SPACE}*[/／]{HORIZONTAL_SPACE}*(?:[A-Za-z_]|{RATE_TIME})'
+    rf'|{HORIZONTAL_SPACE}+(?i:per){HORIZONTAL_SPACE}+{RATE_TIME}'
+    rf'|{HORIZONTAL_SPACE}*每{HORIZONTAL_SPACE}*{RATE_TIME})')
+UNQUALIFIED_LIMIT_NAMES = ('上限', '阈值', '限额', '门槛', 'limit', 'threshold')
+BYTE_LIMIT = re.compile(
+    r'(?:^|[，,。；;、！!？?\n])[ \t]*(?:精确[ \t]*)?'
+    r'(?P<name>[\u3400-\u9fff]{0,24}(?:上限|阈值|限额|门槛)|(?:[a-z][a-z0-9_-]*[ \t]+){0,3}(?:limit|threshold))'
+    r'[ \t]*(?:(?P<plus>加|[+＋]|plus)|为|是|[:=：]|is)[ \t]*$', re.I)
 WRITTEN_DURATION = re.compile(
     r'(?<![\d零〇一二两三四五六七八九十百千万亿])'
     rf'(?P<chinese>{CHINESE_VALUE})'
@@ -89,10 +105,16 @@ RELATIVE_DAY = re.compile(
 DIFFERENT_DATE_PREFIX = re.compile(r'\b(?:on|to|choose|pick|select)[ \t]+$|'
                                    r'\b(?:reschedule|schedule|move|shift)[^.;!?\r\n]{0,60}\bfor[ \t]+$', re.I)
 TEMPORAL_KEYS = ('time-seconds:', 'business-days:', 'business-hours:', 'relative-business-day:', 'relative-calendar-day:')
+BYTE_KEY = 'byte-size:'
+BYTE_INCREMENT_KEY = 'byte-increment:'
 V5_QUANTITY_PREFIX = re.compile(r'(?:[+−-]|[\d零〇一二两三四五六七八九十][ \t]*[/／点．][ \t]*|'
                                 r'\bpoint[- \t]+)$', re.I)
 QUANTITY_PREFIX = re.compile(r'(?:[+−-]|[\d零〇一二两三四五六七八九十百千万]\s*[/／⁄∕点．]\s*|'
                              r'[零〇一二两三四五六七八九十百千万]分之\s*|\bpoint[- \t]+)$', re.I)
+SHARED_DURATION_RANGE = re.compile(
+    rf'(?<![A-Za-z\d_.,+−–—~～/／-])(?P<lower>{ARABIC_VALUE})'
+    r'(?:[ \t]*(?:至|到|[-–—~～])[ \t]*|[ \t]+to[ \t]+)(?=\d)', re.I)
+RANGE_QUANTITY_PREFIX = re.compile(r'[第+−][ \t]*$')
 UNQUANTIFIED_ARTICLE = re.compile(r'\b(?:on|during)\s+$', re.I)
 WRITTEN_SECONDS = {**FULL_SECONDS, '自然日': Decimal(86400), '周': Decimal(604800)}
 ENGLISH_VALUES = ENGLISH_SMALL | ENGLISH_TENS | {'a': 1, 'an': 1}
@@ -118,8 +140,27 @@ V9_ATOM_POLICY = {**V8_ATOM_POLICY, 'policy': 'grounded-atoms-v9', 'relative_day
                   'different_date_prefix': DIFFERENT_DATE_PREFIX.pattern}
 V10_ATOM_POLICY = {**V9_ATOM_POLICY, 'policy': 'grounded-atoms-v10', 'qualified_duration': QUALIFIED_DURATION.pattern}
 # Avoid reading the last character of “班次” plus the first character of “日志” as a date.
-ATOM_POLICY = {**V10_ATOM_POLICY, 'policy': 'grounded-atoms-v11',
-               'relative_day': RELATIVE_DAY.pattern.replace('[日天]', '(?:日(?!志)|天)')}
+V11_ATOM_POLICY = {**V10_ATOM_POLICY, 'policy': 'grounded-atoms-v11',
+                   'relative_day': RELATIVE_DAY.pattern.replace('[日天]', '(?:日(?!志)|天)')}
+V12_ATOM_POLICY = {**V11_ATOM_POLICY, 'policy': 'grounded-atoms-v12',
+                   'shared_duration_range': SHARED_DURATION_RANGE.pattern,
+                   'range_quantity_prefix': RANGE_QUANTITY_PREFIX.pattern}
+# “一个周转箱” and “三个周期” quantify objects or cycles, so 周 is not a unit here.
+V13_WEEK_UNIT = r'周(?![转期刊报末边年])'
+V13_ATOM_POLICY = {**V12_ATOM_POLICY, 'policy': 'grounded-atoms-v13',
+                   'written_duration': WRITTEN_DURATION.pattern.replace('|周)', '|' + V13_WEEK_UNIT + ')'),
+                   'qualified_duration': QUALIFIED_DURATION.pattern.replace('|周)', '|' + V13_WEEK_UNIT + ')')}
+# “周期间” contains the duration unit followed by “期间”.
+WEEK_UNIT = r'周(?!期(?!间)|[转刊报末边年])'
+V14_ATOM_POLICY = {**V13_ATOM_POLICY, 'policy': 'grounded-atoms-v14',
+                   'written_duration': V13_ATOM_POLICY['written_duration'].replace(V13_WEEK_UNIT, WEEK_UNIT),
+                   'qualified_duration': V13_ATOM_POLICY['qualified_duration'].replace(V13_WEEK_UNIT, WEEK_UNIT)}
+ATOM_POLICY = {**V14_ATOM_POLICY, 'policy': 'grounded-atoms-v15',
+               'byte_amount': BYTE_AMOUNT.pattern, 'byte_multipliers': BYTE_MULTIPLIERS,
+               'byte_limit': BYTE_LIMIT.pattern, 'byte_limit_names': list(UNQUALIFIED_LIMIT_NAMES),
+               'byte_increment': 'unique-same-named-field-base; exact-integer-bytes',
+               'untyped_matches': 'retain-v14-evidence-extraction',
+               'byte_match': 'equal-exact-bytes; slash-pair-needs-an-explicit-unit-on-both-sides'}
 
 
 class MissingAtomEvidence(ValueError):
@@ -166,13 +207,60 @@ def _time_key(amount, multiplier):
         return 'time-seconds:' + exact_decimal(amount * multiplier)
 
 
+def _duration_key(amount, unit):
+    unit = ' '.join(unit.lower().replace('-', ' ').split())
+    if unit in ('工作小时', 'business hour', 'business hours', 'working hour', 'working hours'):
+        return 'business-hours:' + exact_decimal(amount)
+    if unit == '工作日' or unit.startswith(('business ', 'working ', 'workday')):
+        return 'business-days:' + exact_decimal(amount)
+    unit = unit.removeprefix('elapsed ').removeprefix('continuous ').removeprefix('连续').strip()
+    return _time_key(amount, WRITTEN_SECONDS[unit]) if unit in WRITTEN_SECONDS else None
+
+
 def _excluded_quantity(text, start, prefix):
     return prefix is not None and (prefix.search(text, max(0, start - 64), start)
                                   or LONG_ENGLISH_VALUE.search(text, max(0, start - 64), start))
 
 
-def _written_durations(text, *, prefix, relative_positions):
-    for match in WRITTEN_DURATION.finditer(text):
+def _byte_amounts(text, prefix):
+    measurements, limits = [], {}
+    previous_end = -1
+    for match in BYTE_AMOUNT.finditer(text):
+        start, end = match.span()
+        limit = BYTE_LIMIT.search(text, max(0, start - 40), start)
+        increment = limit and limit['plus']
+        if not increment and _excluded_quantity(text, start, prefix):
+            continue
+        # A slash can separate two capacities, but it also appears in file paths.
+        if text[start - 1:start] in ('/', '／') and previous_end != start - 1:
+            continue
+        amount = Decimal(match['amount'].replace(',', ''))
+        multiplier = BYTE_MULTIPLIERS[match['unit']]
+        with localcontext() as context:
+            context.prec = max(context.prec, len(amount.as_tuple().digits) + len(str(multiplier)))
+            size = amount * multiplier
+        name = ' '.join(limit['name'].lower().split()) if limit else None
+        if limit and not increment:
+            limits.setdefault(name, set()).add(size)
+        measurements.append((match, size, name if increment else None))
+        previous_end = end
+    for match, size, relative_to in measurements:
+        keys = [BYTE_KEY + exact_decimal(size)]
+        if relative_to:
+            keys = [BYTE_INCREMENT_KEY + relative_to + ':' + exact_decimal(size)]
+            bases = limits.get(relative_to, ())
+            ambiguous = relative_to in UNQUALIFIED_LIMIT_NAMES and any(
+                name != relative_to and name.endswith(relative_to) for name in limits)
+            if len(bases) == 1 and not ambiguous:
+                base, = bases
+                if base == base.to_integral_value() and size == size.to_integral_value():
+                    total = Decimal(int(base) + int(size))
+                    keys.append(BYTE_KEY + exact_decimal(total))
+        yield match.span(), {'text': match.group(), 'keys': keys}
+
+
+def _written_durations(text, pattern, *, prefix, relative_positions):
+    for match in pattern.finditer(text):
         if match.start() in relative_positions or _excluded_quantity(text, match.start(), prefix):
             continue
         amount = _duration_amount(match, text)
@@ -207,18 +295,34 @@ def _qualified_durations(text, pattern, relative_positions, prefix, article):
         amount = _duration_amount(match, text)
         if amount is None:
             continue
-        value = exact_decimal(amount)
-        unit = ' '.join((match['chinese_unit'] or match['english_unit']).lower().replace('-', ' ').split())
-        if unit in ('工作小时', 'business hour', 'business hours', 'working hour', 'working hours'):
-            typed = 'business-hours:' + value
-        elif unit == '工作日' or unit.startswith(('business ', 'working ', 'workday')):
-            typed = 'business-days:' + value
+        if typed := _duration_key(amount, match['chinese_unit'] or match['english_unit']):
+            yield start, {'text': match.group(), 'keys': ['number:' + exact_decimal(amount), typed]}
+
+
+def _shared_duration_bounds(text, patterns, numbers, times, relative_positions, prefix):
+    for match in patterns['shared_duration_range'].finditer(text):
+        start, end = match.span()
+        if (start in relative_positions or _excluded_quantity(text, start, prefix)
+                or patterns['range_quantity_prefix'].search(text, max(0, start - 64), start)):
+            continue
+        # Parse the upper bound after the delimiter so a range hyphen is not a minus sign.
+        tail = text[end:]
+        if duration := patterns['qualified_duration'].match(tail):
+            upper_text = duration.group()
+            unit = duration['chinese_unit'] or duration['english_unit']
+            upper = _duration_amount(duration, tail)
         else:
-            unit = unit.removeprefix('elapsed ').removeprefix('continuous ').removeprefix('连续').strip()
-            if unit not in WRITTEN_SECONDS:
+            number = numbers.match(tail)
+            duration = times.fullmatch(number.group().strip()) if number else None
+            if not duration:
                 continue
-            typed = _time_key(amount, WRITTEN_SECONDS[unit])
-        yield start, {'text': match.group(), 'keys': ['number:' + value, typed]}
+            upper_text, unit = duration.group(), duration[2]
+            upper = Decimal(duration[1].strip().replace(',', ''))
+        lower_text = match['lower']
+        lower = Decimal(lower_text.replace(',', ''))
+        for position, amount, raw in ((start, lower, lower_text), (end, upper, upper_text)):
+            if amount is not None and (typed := _duration_key(amount, unit)):
+                yield position, {'text': raw, 'keys': ['number:' + exact_decimal(amount), typed]}
 
 
 def atoms(text, *, all_numbers=False, policy=ATOM_POLICY):
@@ -226,8 +330,8 @@ def atoms(text, *, all_numbers=False, policy=ATOM_POLICY):
     seen = {row['text'] for row in rows}
     numbers, times, seconds = (FULL_NUMBER, FULL_TIME, FULL_SECONDS) if policy.get('full_english_units') else (NUMBER, TIME, SECONDS)
     patterns = {key: re.compile(policy[key], re.I)
-                for key in ('quantity_prefix', 'qualified_duration', 'relative_day', 'unquantified_article',
-                            'different_date_prefix')
+                for key in ('quantity_prefix', 'qualified_duration', 'written_duration', 'relative_day', 'unquantified_article',
+                            'different_date_prefix', 'shared_duration_range', 'range_quantity_prefix')
                 if key in policy}
     relative = list(patterns['relative_day'].finditer(text)) if 'relative_day' in patterns else []
     if date_prefix := patterns.get('different_date_prefix'):
@@ -235,11 +339,16 @@ def atoms(text, *, all_numbers=False, policy=ATOM_POLICY):
                     or date_prefix.search(text, max(0, match.start() - 80), match.start())]
     relative_positions = {position for match in relative for position in range(match.start(), match.end())}
     prefix = patterns.get('quantity_prefix')
+    capacities = dict(_byte_amounts(text, prefix)) if 'byte_amount' in policy else {}
+    capacity_positions = {position for start, end in capacities for position in range(start, end)}
     explicit = (dict(_qualified_durations(text, patterns['qualified_duration'], relative_positions, prefix,
                                          patterns.get('unquantified_article')))
                 if 'qualified_duration' in patterns else {})
+    bounds = (dict(_shared_duration_bounds(text, patterns, numbers, times, relative_positions, prefix))
+              if 'shared_duration_range' in patterns else {})
     for match in numbers.finditer(text):
-        if (match.start() in explicit or match.start() in relative_positions
+        if (match.start() in explicit or match.start() in bounds or match.start() in capacity_positions
+                or match.start() in relative_positions
                 or _excluded_quantity(text, match.start(), prefix)):
             continue
         raw = match.group().strip()
@@ -254,22 +363,28 @@ def atoms(text, *, all_numbers=False, policy=ATOM_POLICY):
         if raw not in seen:
             rows.append({'text': raw, 'keys': keys})
             seen.add(raw)
-    durations = (list(_written_durations(text, prefix=prefix, relative_positions=relative_positions))
-                 if policy.get('written_duration') else [])
+    durations = (_written_durations(text, patterns['written_duration'], prefix=prefix,
+                                    relative_positions=relative_positions)
+                 if 'written_duration' in patterns else ())
     for row in [*durations, *explicit.values(), *(_relative_day(match) for match in relative)]:
         if row['text'] not in seen:
             rows.append(row)
             seen.add(row['text'])
+    for value in [*bounds.values(), *capacities.values()]:
+        if value not in rows:
+            rows.append(value)
     return rows
 
 
 def present(atom, text, *, policy=ATOM_POLICY):
-    available = {key for candidate in atoms(text, all_numbers=True, policy=policy) for key in candidate['keys']}
     keys = set(atom['keys'])
     if policy is not LEGACY_ATOM_POLICY:
-        time_values = {key for key in keys if key.startswith(TEMPORAL_KEYS)}
-        if time_values:
-            keys = time_values
+        typed_values = {key for key in keys if key.startswith(TEMPORAL_KEYS + (BYTE_KEY, BYTE_INCREMENT_KEY))}
+        if typed_values:
+            keys = typed_values
+        elif 'byte_amount' in policy:
+            policy = V14_ATOM_POLICY
+    available = {key for candidate in atoms(text, all_numbers=True, policy=policy) for key in candidate['keys']}
     return bool(keys & available)
 
 

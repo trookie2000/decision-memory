@@ -143,6 +143,56 @@ class OfficialPredictionIntegrityTests(unittest.TestCase):
                 'positives': [{'ref_id': 'K1', 'coverage': 'full', 'items': [key], 'notes': '规则完整。'},
                               {'ref_id': 'K2', 'coverage': 'missing', 'items': [], 'notes': '没有门槛预测。'}]}
 
+    def run_predictions(self, directory):
+        dataset, output = self.predictions(directory)
+        records = []
+        for index, path in enumerate(sorted(output.glob('*.json')), 1):
+            result = json.loads(path.read_text())
+            folder = output / 'samples' / f'{index:03d}'
+            folder.mkdir(parents=True)
+            path.rename(folder / 'result.json')
+            records.append({'status': 'success', 'sample_id': result['sample_id'],
+                            'input_fingerprint': result['input_fingerprint'],
+                            'result_digest': result['result_digest']})
+        report = {'schema_version': 1, 'status': 'completed', 'input_scope': 'stage',
+                  'succeeded': len(records), 'failed': 0, 'records': records}
+        (output / 'report.json').write_text(json.dumps(report))
+        return dataset, output, report
+
+    def test_scores_a_completed_run_directory_in_report_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dataset, output, manifest = self.run_predictions(directory)
+            unlisted = output / 'samples' / '999'
+            unlisted.mkdir()
+            (unlisted / 'result.json').write_text('未登记的文件')
+            judge = FakeClient([self.judgment()])
+            report = official_eval.evaluate(dataset, output, judge)
+        self.assertEqual([row['sample_id'] for row in report['prediction_bindings']],
+                         [row['sample_id'] for row in manifest['records']])
+        self.assertEqual(report['total']['recall'], 0.5)
+        self.assertEqual(len(judge.prompts), 1)
+
+    def test_incomplete_run_fails_before_scoring(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dataset, output, report = self.run_predictions(directory)
+            report.update(status='partial', succeeded=1, failed=1)
+            report['records'][0]['status'] = 'failed'
+            (output / 'report.json').write_text(json.dumps(report))
+            judge = FakeClient([])
+            with self.assertRaisesRegex(ValueError, '全部完成'):
+                official_eval.evaluate(dataset, output, judge)
+            self.assertEqual(judge.prompts, [])
+
+    def test_result_digest_must_match_the_run_report_before_scoring(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dataset, output, report = self.run_predictions(directory)
+            report['records'][0]['result_digest'] = 'reported-other-digest'
+            (output / 'report.json').write_text(json.dumps(report))
+            judge = FakeClient([])
+            with self.assertRaisesRegex(ValueError, '报告.*不一致'):
+                official_eval.evaluate(dataset, output, judge)
+            self.assertEqual(judge.prompts, [])
+
     def test_forged_quotes_fail_before_any_judging_even_after_rehash(self):
         with tempfile.TemporaryDirectory() as directory:
             dataset, output = self.predictions(directory)

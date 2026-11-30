@@ -12,7 +12,7 @@ from .evaluation import digest
 from .grounded import GroundedNeedsReview, extract_grounded
 from .pipeline import STAGE_MODES, extract, first_request
 from .requirements import RequirementSample, discover_requirements, load_requirement_manifest, read_requirement_manifest
-from .run_report import render_result_html, render_run_html, render_run_markdown
+from .run_report import render_result_html, render_run_html, render_run_markdown, render_unavailable_stage_html, sample_title
 from .sources import discover_samples
 from .storage import save_result, validate_saved, write_json, write_text
 
@@ -60,10 +60,18 @@ def _totals(clients):
 
 
 class ReceiptClient(ModelClient):
-    def __init__(self, config, path, before, notify, *, max_seconds):
+    def __init__(self, config, path, before, notify, *, max_seconds, progress=None):
         super().__init__(config)
         self.path, self.before, self.notify = path, before, notify
         self.started, self.max_seconds = time.monotonic(), max_seconds
+        self.progress, self.step_label = progress, ''
+
+    def audit_step(self, name, attempt):
+        review = '合成' if self.config.grounded_strategy == 'evidence-first' else '复核'
+        label = {'inventory': '清点证据', 'extract': '提取草稿', 'review': review,
+                 'source-sweep': '独立扫描原文', 'reconcile': '定点复核', 'item-eligibility': '条目资格审查'}.get(name, name)
+        self.step_label = f'修复 · {label}' if attempt > 1 else label
+        self.progress.update('准备' + self.step_label)
 
     def complete(self, system, user, *, strict_json=False):
         self.before()
@@ -93,6 +101,9 @@ class ReceiptClient(ModelClient):
         requested = self.config
         self.config = replace(requested, timeout=min(requested.timeout, remaining), retries=0)
         try:
+            if self.progress is not None:
+                prefix = f'{self.step_label} · ' if self.step_label else ''
+                self.progress.update(f'{prefix}请求 {number} · 等待回复')
             payload = super().complete(system, user, strict_json=True)
             write_json(stem.with_suffix('.response.json'), payload)
             receipt.update(status='received', provider_execution='response_received')
@@ -113,12 +124,16 @@ class ReceiptClient(ModelClient):
             receipt['finished_at'] = time.time()
             receipt['call'] = dict(self.calls[-1]) if len(self.calls) >= number else None
             write_json(stem.with_suffix('.receipt.json'), receipt, overwrite=True)
+            if self.progress is not None:
+                self.progress.update('本地校验回复' if receipt['status'] == 'received' else '整理调用回执')
             self.notify()
 
 
 def execute_run(samples, config, output, *, scope='stage', mode='grounded', max_http_attempts=32,
-                max_input_tokens=500_000, max_output_tokens=100_000, max_seconds=2700):
+                max_input_tokens=500_000, max_output_tokens=100_000, max_seconds=2700, progress=None):
     samples, output = list(samples), Path(output)
+    if progress is not None:
+        progress.update('检查输入和配置', total=len(samples))
     if not samples or scope not in ('stage', 'requirement') or mode not in STAGE_MODES:
         raise ValueError('输入、scope 或 mode 无效')
     if any(isinstance(sample, RequirementSample) != (scope == 'requirement') for sample in samples):
@@ -138,6 +153,7 @@ def execute_run(samples, config, output, *, scope='stage', mode='grounded', max_
         system, user = first_request(sample, mode, config=config)
         if len(system) + len(user) > config.max_input_chars:
             raise ValueError('输入预检超过 max_input_chars，未发送请求')
+    sample_titles = {sample.sample_id: sample_title(sample) for sample in samples}
     from .batch_gate import implementation_signature
     output.mkdir(parents=True, exist_ok=False)
     clients, started = [], time.monotonic()
@@ -155,11 +171,13 @@ def execute_run(samples, config, output, *, scope='stage', mode='grounded', max_
     def persist():
         report['metrics'] = _totals(clients)
         report['succeeded'] = sum(r['status'] == 'success' for r in report['records'])
+        report['review_pending'] = sum(r['status'] == 'published_with_review' for r in report['records'])
+        report['published'] = report['succeeded'] + report['review_pending']
         report['failed'] = sum(r['status'] in ('failed', 'needs_review') for r in report['records'])
         report['wall_seconds'] = round(time.monotonic() - started, 3)
         write_json(output / 'report.json', report, overwrite=True)
         write_text(output / 'report.md', render_run_markdown(report), overwrite=True)
-        write_text(output / 'report.html', render_run_html(report), overwrite=True)
+        write_text(output / 'report.html', render_run_html(report, sample_titles=sample_titles), overwrite=True)
 
     def before():
         totals = _totals(clients)
@@ -167,30 +185,56 @@ def execute_run(samples, config, output, *, scope='stage', mode='grounded', max_
                 or totals['known_completion_tokens'] >= max_output_tokens):
             raise RunBudgetExhausted('达到调用或已知 token 预算，停止启动请求')
 
-    persist()
     try:
+        persist()
         for index, (sample, row) in enumerate(zip(samples, report['records']), 1):
             folder = output / 'samples' / f'{index:03d}'
+            if progress is not None:
+                progress.update('准备模型输入', current=(index, sample.stage, sample.sample_id))
             row.update(status='running', started_at=time.time())
             sample_started = time.monotonic()
-            client = ReceiptClient(effective, folder / 'calls', before, persist, max_seconds=max_seconds)
+            client = ReceiptClient(effective, folder / 'calls', before, persist, max_seconds=max_seconds,
+                                   progress=progress)
             clients.append(client)
             persist()
             stop = False
             try:
                 before()
                 if mode == 'grounded':
-                    result = extract_grounded(sample, client, folder / 'audit')
+                    result = extract_grounded(sample, client, folder / 'audit',
+                                              step_progress=client.audit_step if progress is not None else None,
+                                              publish_partial=True)
                 elif isinstance(sample, RequirementSample):
                     from .requirement_pipeline import extract_requirement
                     result = extract_requirement(sample, client, mode)
                 else:
                     result = extract(sample, client, mode)
+                if progress is not None:
+                    progress.update('校验并保存结果')
                 save_result(folder / 'result.json', result, sample=sample)
                 validate_saved(result, sample)
                 write_text(folder / 'result.html', render_result_html(result, sample))
                 row.update(status='success', items=len(result['items']), open_questions=len(result['open_questions']),
                            result_digest=result['result_digest'])
+                if review := result.get('publication_review'):
+                    row.update(status='published_with_review', items_to_review=review['original_items'] - row['items'],
+                               questions_to_review=review['original_questions'] - row['open_questions'])
+                if prior := result.get('baseline_publication_review'):
+                    row.update(status='published_with_review', items_to_review=len(prior['items_to_review']),
+                               questions_to_review=len(prior['questions_to_review']))
+                eligibility = result.get('item_eligibility', {})
+                if eligibility.get('held'):
+                    row.update(status='published_with_review', eligibility_to_review=len(eligibility['held']))
+                if fallback := (result.get('reconcile_fallback') or eligibility.get('fallback_reason')):
+                    key = 'eligibility_fallback' if eligibility else 'reconcile_fallback'
+                    row.update(status='published_with_review', **{key: fallback})
+                    if any(c.get('transport_status') == 'unknown' for c in client.calls):
+                        report['status'], stop = 'unknown', True
+                    elif eligibility.get('budget_exhausted'):
+                        report['status'], stop = 'budget_exhausted', True
+                    elif any(f'HTTP {code}' in fallback for code in (401, 402, 403)):
+                        report.update(status='failed', stop_reason='authentication_or_billing')
+                        stop = True
             except (ValueError, OSError, ModelError) as error:
                 unknown = any(c.get('transport_status') == 'unknown' for c in client.calls)
                 if unknown:
@@ -210,14 +254,30 @@ def execute_run(samples, config, output, *, scope='stage', mode='grounded', max_
                 row['metrics'] = client.metrics()
                 row['wall_seconds'] = round(time.monotonic() - sample_started, 3)
                 persist()
+            if progress is not None:
+                progress.update('整理运行报告', processed=report['published'] + report['failed'])
             if stop:
                 break
         if report['status'] == 'running':
-            success = report['succeeded']
-            report['status'] = 'completed' if success == len(samples) else 'partial' if success else 'failed'
+            published = report['published']
+            if published == len(samples):
+                report['status'] = 'completed_with_review' if report['review_pending'] else 'completed'
+            else:
+                report['status'] = 'partial' if published else 'failed'
+        for index, (sample, row) in enumerate(zip(samples, report['records']), 1):
+            if row['status'] in ('success', 'published_with_review'):
+                continue
+            page = output / 'samples' / f'{index:03d}' / 'result.html'
+            if page.exists():
+                continue
+            write_text(page, render_unavailable_stage_html(row, sample))
+            row['report_available'] = True
+        persist()
     except BaseException:
         report['status'] = 'interrupted'
+        for row in report['records']:
+            if row['status'] == 'running':
+                row['status'] = 'interrupted'
         persist()
         raise
-    persist()
     return report

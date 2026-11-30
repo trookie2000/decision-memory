@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 from dataclasses import replace
+from html import escape
 from pathlib import Path
 
 from .evaluation import digest
@@ -119,6 +120,8 @@ def render_markdown(result):
         lines.extend(['字段支持复核：' + review_status, ''])
         lines.extend(['节点顺序：' + ' → '.join(node['id'] + '（' + node['stage'] + '）' for node in result['nodes']),
                       '', '以下条目为最终知识快照。' if result.get('schema_version') in (5, 6) else '以下条目为当前知识，历史版本另列。', ''])
+    if not result['items']:
+        lines.extend(['本阶段没有可核验的结论。', ''])
     for item in result['items']:
         lines.extend([f'## {item["id"]}', ''])
         for key, title in (('conclusion', '结论'), ('reason', '理由'), ('boundary', '适用边界')):
@@ -128,6 +131,12 @@ def render_markdown(result):
                 label = ' · 程序补充的流程标题' if evidence['source_id'] in field.get('evidence_context', {}).get('added_source_ids', []) else ''
                 if evidence['source_id'] in field.get('evidence_retrieval', {}).get('added_source_ids', []):
                     label += ' · 程序检索补充引文'
+                if evidence['source_id'] == field.get('evidence_reference', {}).get('source_id'):
+                    label += ' · 程序补充的规范引用'
+                if evidence['source_id'] == field.get('evidence_title', {}).get('source_id'):
+                    label += ' · 程序补充的产物标题'
+                if evidence['source_id'] == field.get('evidence_linked_turn', {}).get('source_id'):
+                    label += ' · 程序补充的同轮原文'
                 lines.extend([f'- `{evidence["source_id"]}` · {evidence["file"]} 第 {evidence["line"]} 行' + label,
                               f'  > {evidence["quote"]}', ''])
     if result['open_questions']:
@@ -137,6 +146,17 @@ def render_markdown(result):
             for evidence in question['evidence']:
                 label = ' · 程序补充的流程标题' if evidence['source_id'] in question.get('evidence_context', {}).get('added_source_ids', []) else ''
                 lines.append(f'  - `{evidence["source_id"]}` · {evidence["file"]} 第 {evidence["line"]} 行{label} · {evidence["quote"]}')
+        lines.append('')
+    if review := result.get('publication_review'):
+        item_count = review['original_items'] - len(review['published_item_indexes'])
+        question_count = review['original_questions'] - len(review['published_question_indexes'])
+        counts = [f'{count} {label}' for count, label in ((item_count, '条知识'), (question_count, '项未决事项')) if count]
+        note = '和'.join(counts) + '待复核。' if counts else '发布前触发了校验问题，现有可核验内容已出卷。'
+        lines.extend(['## 待复核', '', note, ''])
+        for key, unit, label in (('items_to_review', '条', '知识'), ('questions_to_review', '项', '待确认事项')):
+            for entry in review[key]:
+                reason = escape(' '.join(entry['reason'].split()))
+                lines.append(f'- 原回复第 {entry["index"]} {unit}{label} · {reason}')
         lines.append('')
     if result.get('decision_history'):
         lines.extend(['## 决策历史', '', '以下内容已被后续决定替换或解决，不属于现行知识。', ''])

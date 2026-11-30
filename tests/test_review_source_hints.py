@@ -6,6 +6,45 @@ from decision_memory.sources import make_sample
 
 
 class ReviewSourceHintTests(unittest.TestCase):
+    def test_named_proposal_requires_checking_adoption_of_that_name(self):
+        from decision_memory.source_hints import citation_review_hints
+
+        sample = make_sample(
+            'Agent: 如果要实现去重，建议用 Sable。\n'
+            '用户：确认成功后记录标记。\n用户：下一阶段采用 Sableplus。\n'
+            'Agent: 另建议用 Citrine。\n用户：已确认采用 Citrine。',
+            '成功后记录标记。', 'design',
+        )
+        unset = {'text': '未说明', 'evidence': []}
+        answer = {'items': [
+            {'conclusion': {'text': '成功后由 Sable 记录标记。',
+                            'evidence': [{'source_id': 'D00002'}, {'source_id': 'A00001'}]},
+             'reason': unset, 'boundary': unset},
+            {'conclusion': {'text': '当前采用 Citrine。', 'evidence': [{'source_id': 'D00005'}]},
+             'reason': unset, 'boundary': unset},
+        ]}
+        hints = citation_review_hints(answer, sample)
+        self.assertEqual(hints['proposed_names'], [{'item_index': 1, 'field': 'conclusion', 'name': 'Sable',
+                                                   'proposal_source_ids': ['D00001'], 'other_source_ids': []}])
+
+    def test_fallback_overlap_flags_combined_branches_without_deleting_either(self):
+        from decision_memory.source_hints import citation_review_hints
+
+        sample = make_sample('用户：双支分别处理。', '走人工核对。\n延迟十秒重读。\n汇总仅用于夜班。', 'design')
+
+        def item(kind, text, *sources):
+            unset = {'text': '未说明', 'evidence': []}
+            return {'kind': kind, 'conclusion': {'text': text, 'evidence': [{'source_id': source} for source in sources]},
+                    'reason': unset, 'boundary': unset}
+
+        answer = {'items': [item('decision', '走人工核对。', 'A00001'),
+                            item('decision', '延迟十秒重读。', 'A00002'),
+                            item('fallback', '两种异常分别按其路径处理。', 'A00001', 'A00002'),
+                            item('fallback', '每种异常只在夜班切换处理。', 'A00001', 'A00002', 'A00003')]}
+        hints = citation_review_hints(answer, sample)
+        self.assertEqual(hints['fallback_overlap'], [{'item_index': 3, 'peer_item_indexes': [1, 2]}])
+        self.assertEqual(len(answer['items']), 4)
+
     def test_field_witnesses_locate_peer_evidence_without_borrowing_it(self):
         from decision_memory.source_hints import field_witnesses
 

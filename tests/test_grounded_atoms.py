@@ -1,15 +1,103 @@
 import unittest
 
-from decision_memory.grounded_atoms import atoms, present
+from decision_memory.grounded_atoms import V14_ATOM_POLICY, atoms, present
+
+
+class CapacityEvidenceTests(unittest.TestCase):
+    def test_compact_spaced_and_exact_byte_equivalents(self):
+        for claim, quote in (('80 MB', '归档上限80MB。'), ('80MB', '归档上限 80\u00a0MB。'),
+                             ('1 GiB', '容量 1,024MiB。'), ('0.75 MiB', '空间预算768 KiB。'),
+                             ('2 MB', '最多 2,000,000 字节。'), ('80 MB', 'Up to 80 MB per file.')):
+            with self.subTest(claim=claim, quote=quote):
+                amount, = atoms(claim)
+                self.assertTrue(present(amount, quote))
+        second, = atoms('100 MB')
+        self.assertTrue(present(second, '分别限制 80 MB,100 MB。'))
+
+    def test_a_size_does_not_match_a_different_unit_type_or_larger_quantity(self):
+        amount, = atoms('80 MB')
+        for quote in ('80 MiB', '180 MB', '80', '80 人', '80Mb', '80 MB/s', '80MB／秒',
+                      '80 MB per second', '80 MB/10 秒', '80 MB per 5 seconds', '80 MB 每 2 秒',
+                      '1 / 80 MB', 'quota_80MB', '/archive/80MB', '80MB.txt', 'file#80MB'):
+            with self.subTest(quote=quote):
+                self.assertFalse(present(amount, quote))
+
+    def test_compact_capacity_does_not_prove_an_ordinary_count(self):
+        count, = atoms('仅接受 80 条记录。')
+        self.assertFalse(present(count, '归档上限80MB。'))
+        self.assertEqual(present(count, '归档上限 80 MB。'),
+                         present(count, '归档上限 80 MB。', policy=V14_ATOM_POLICY))
+        self.assertTrue(present(count, '允许保存 80 条记录。'))
+
+    def test_two_explicit_storage_budgets_are_checked_individually(self):
+        budgets = atoms('512MiB/8MiB')
+        self.assertEqual([value['text'] for value in budgets], ['512MiB', '8MiB'])
+        self.assertTrue(present(budgets[0], '预算 512 MiB / 8 MiB。'))
+        self.assertTrue(present(budgets[1], '预算 512 MiB / 8 MiB。'))
+        self.assertFalse(present(budgets[1], '预算 512 MiB / 8 MB。'))
+
+    def test_threshold_increment_uses_the_unique_explicit_base_in_its_field(self):
+        base, increment = atoms('阈值为 64 MiB，阈值加 1 字节即拒绝。')
+        self.assertTrue(present(base, '67,108,864 字节通过。'))
+        self.assertTrue(present(increment, '67,108,865 字节拒绝。'))
+        self.assertFalse(present(increment, '67,108,866 字节拒绝。'))
+        self.assertFalse(present(increment, '表头留 1 字节。'))
+        self.assertTrue(present(increment, '阈值加 1 字节值应当拒绝。'))
+        conflicting = atoms('阈值为 64 MiB，也曾用阈值为 65 MiB。阈值加 1 字节即拒绝。')[-1]
+        self.assertFalse(present(conflicting, '67,108,865 字节拒绝。'))
+        unrelated = atoms('文件上限为 64 MiB，缓存上限加 1 字节即拒绝。')[-1]
+        self.assertFalse(present(unrelated, '67,108,865 字节拒绝。'))
+
+    def test_same_written_size_can_be_an_absolute_amount_and_an_increment(self):
+        header, increment = atoms('表头占用 1 字节，阈值加 1 字节即拒绝。')
+        self.assertTrue(present(header, '表头占用 1 字节。'))
+        self.assertFalse(present(increment, '表头占用 1 字节。'))
 
 
 class DurationEvidenceTests(unittest.TestCase):
+    def test_ranges_can_share_the_upper_duration_unit(self):
+        for claim, source in [('20 秒', '片段先按 20 到 90 秒的时长送审。'),
+                              ('20 秒', 'Keep clips between 20–90s.'),
+                              ('90 秒', 'Keep clips from 20-90s.'),
+                              ('90 秒', 'Wait 1.5 to 2.5 minutes.'),
+                              ('3 个工作日', '使用 3 至 5 个工作日。')]:
+            with self.subTest(claim=claim, source=source):
+                amount, = atoms(claim)
+                self.assertTrue(present(amount, source))
+
+    def test_range_does_not_take_a_unit_from_unrelated_or_partial_values(self):
+        amount, = atoms('20 秒')
+        for source in ('20 个片段在 90 秒内提交。', '先选 20 个片段，再等 90 秒。',
+                       '检查码为 120–190 秒。', '取值为 -20 到 90 秒。',
+                       '进度为 1 / 20 到 90 秒。', '第 20 到 90 秒标记试听。',
+                       '范围为 20 到 90 个工作日。', '离线 20 到 90。'):
+            with self.subTest(source=source):
+                self.assertFalse(present(amount, source))
+
+    def test_predicted_range_binds_both_ends_as_durations(self):
+        lower = next(row for row in atoms('允许 20 人参加，在 20 至 90 秒内完成。')
+                     if 'time-seconds:20' in row['keys'])
+        self.assertIn('time-seconds:20', lower['keys'])
+        self.assertTrue(present(lower, '最低时长为 20 秒。'))
+        self.assertFalse(present(lower, '允许 20 位评审。'))
+
     def test_shift_log_does_not_introduce_a_next_day_requirement(self):
         self.assertEqual(atoms('班次日志以确认事件为准。'), [])
         self.assertEqual(atoms('依次日志归档。'), [])
         self.assertEqual(atoms('次日归档班次日志。'), [
             {'text': '次日', 'keys': ['relative-calendar-day:next']},
         ])
+
+    def test_week_duration_does_not_match_the_start_of_a_compound_word(self):
+        week, = atoms('保留一个周。')
+        self.assertIn('time-seconds:604800', week['keys'])
+        for source in ('同一个周转箱可能有多次扫码。', '已完成三个周期。', '有 1 个周报待看。'):
+            with self.subTest(source=source):
+                self.assertEqual(atoms(source), [])
+                self.assertFalse(present(week, source))
+        for source in ('一个周以后归档。', '最近 1 周内入库。', '在一周期间保留记录。', '等待 7 天。'):
+            with self.subTest(source=source):
+                self.assertTrue(present(week, source))
 
     def test_spelled_english_units_support_the_same_chinese_duration(self):
         for claim, source in [('21 天', 'Available for 21 calendar days after closure.'),

@@ -285,6 +285,24 @@ def read_text(path: Path) -> str:
     return path.read_bytes().decode('utf-8')
 
 
+def zip_members(archive):
+    """Index regular members, recovering UTF-8 names from exporters that omit the UTF-8 flag."""
+    members = {}
+    for member in archive.infolist():
+        name = member.filename
+        if not member.flag_bits & 0x800:
+            try:
+                name = name.encode('cp437').decode('utf-8')
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                pass
+        if member.is_dir() or name.startswith('__MACOSX/'):
+            continue
+        if name in members:
+            raise ValueError('ZIP 包含重复路径')
+        members[name] = member
+    return members
+
+
 def load_sample(dialogue: Path, artifact: Path, stage: str) -> Sample:
     return make_sample(read_text(dialogue), read_text(artifact), stage,
                        dialogue.parent.name + '-' + stage, str(dialogue), str(artifact))
@@ -354,14 +372,17 @@ def list_requirement_files(path: Path, selected=lambda requirement: True) -> lis
     archive = None if not path.is_file() else zipfile.ZipFile(path)
     try:
         if archive:
-            names = [name for name in archive.namelist() if not name.endswith('/')]
+            members = zip_members(archive)
+            names = members.keys()
 
             def reader(name):
+                original_name = members[name].filename
+
                 def read():
                     with zipfile.ZipFile(path) as again:
-                        if again.getinfo(name).file_size > MAX_FILE_BYTES:
+                        if again.getinfo(original_name).file_size > MAX_FILE_BYTES:
                             raise ValueError('ZIP 材料超过 2 MB 上限')
-                        return again.read(name).decode('utf-8')
+                        return again.read(original_name).decode('utf-8')
                 return read
         else:
             if not path.is_dir():
@@ -378,7 +399,8 @@ def list_requirement_files(path: Path, selected=lambda requirement: True) -> lis
         entries = []
         for name in sorted(names):
             parts = PurePosixPath(name).parts
-            if not name.endswith('.md') or '评测标注' in parts:
+            if (not name.endswith('.md') or '评测标注' in parts or '__MACOSX' in parts
+                    or parts[-1].startswith('._')):
                 continue
             folder_index = next((i for i, part in enumerate(parts) if part in ('上下文', '产物')), None)
             if folder_index is None or folder_index == 0:
@@ -400,14 +422,14 @@ def discover_pairs(path: Path, selected=lambda requirement, stage: True) -> list
     try:
         if path.is_file():
             archive = zipfile.ZipFile(path)
-            names = archive.namelist()
-            if len(names) != len(set(names)):
-                raise ValueError('ZIP 包含重复路径')
+            members = zip_members(archive)
+            names = members.keys()
 
             def read(name):
-                if archive.getinfo(name).file_size > MAX_FILE_BYTES:
+                member = members[name]
+                if member.file_size > MAX_FILE_BYTES:
                     raise ValueError('ZIP 材料超过 2 MB 上限')
-                return archive.read(name).decode('utf-8')
+                return archive.read(member.filename).decode('utf-8')
         else:
             if not path.is_dir():
                 raise ValueError('样本路径不存在')
@@ -422,7 +444,7 @@ def discover_pairs(path: Path, selected=lambda requirement, stage: True) -> list
         pairs = []
         for name in sorted(names):
             parts = PurePosixPath(name).parts
-            if len(parts) < 3 or parts[-2] != '上下文' or '评测标注' in parts:
+            if len(parts) < 3 or parts[-2] != '上下文' or '评测标注' in parts or '__MACOSX' in parts:
                 continue
             for stage, (dialogue_name, artifact_name) in STAGES.items():
                 if parts[-1] != dialogue_name:

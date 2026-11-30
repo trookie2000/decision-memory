@@ -7,13 +7,14 @@ from dataclasses import replace
 from pathlib import Path
 
 from .evaluation import digest
-from .client import ModelOutputError
+from .client import ModelError, ModelOutputError
 from .requirement_audit import POLICY, POLICY_DATA, build_coverage_catalog, validate_evidence_audit
 from .requirement_grounding import reason_obligations, validate_grounding_review
 from .requirement_memory import compile_memory
 from .requirement_pipeline import EXTRACT, REVIEW, requirement_result
 from .storage import write_json, write_text
 from .requirements import supplement_hash, supplement_prompt
+from .validation import unwrap_response
 
 AUDIT_INSTRUCTIONS = '''
 本轮开启 evidence-v1 证据准入和候选覆盖核查。复用本次复核，不请求其他模型。
@@ -68,16 +69,37 @@ def _review_markers(payload):
     return _markers_in(payload) | _markers_in(payload.get('response'))
 
 
-def _markers_in(payload):
+def _unsupported_statement(items, index, field_name):
+    if not isinstance(items, list) or not 1 <= index <= len(items) or not isinstance(items[index - 1], dict):
+        return None
+    item = items[index - 1]
+    conclusion, field = item.get('conclusion'), item.get(field_name)
+    if isinstance(conclusion, dict) and isinstance(field, dict):
+        subject, claim = conclusion.get('text'), field.get('text')
+        if isinstance(subject, str) and isinstance(claim, str):
+            return ('unsupported_statement', index, field_name, subject.strip(), claim.strip())
+    return None
+
+
+def _markers_in(payload, *, allow_singleton=True):
     result = set()
     if not isinstance(payload, dict):
         return result
     checks = payload.get('field_checks')
+    items = payload.get('items')
+    if isinstance(checks, dict) and allow_singleton:
+        checks = [checks]
     if isinstance(checks, list):
         for row in checks:
-            if (isinstance(row, dict) and row.get('status') == 'unsupported'
-                    and type(row.get('item_index')) is int and isinstance(row.get('field'), str)):
-                result.add(('field_checks', row['item_index'], row['field']))
+            if not isinstance(row, dict) or row.get('status') != 'unsupported':
+                continue
+            index, name = row.get('item_index'), row.get('field')
+            if type(index) is not int or not isinstance(name, str):
+                result.add(('malformed_unsupported_check', digest(row)))
+                continue
+            result.add(('field_checks', index, name))
+            if statement := _unsupported_statement(items, index, name):
+                result.add(statement)
     audit = payload.get('evidence_audit')
     if not isinstance(audit, dict):
         return result
@@ -94,9 +116,16 @@ def _markers_in(payload):
     return result
 
 
+def _unbound_field_markers(markers):
+    bound = {row[1:3] for row in markers if row[0] == 'unsupported_statement'}
+    return {row for row in markers if row[0] == 'malformed_unsupported_check'
+            or (row[0] == 'field_checks' and row[1:3] not in bound)}
+
+
 class AuditRun:
-    def __init__(self, path, sample, client, requested, *, prompt_hash=None):
+    def __init__(self, path, sample, client, requested, *, prompt_hash=None, progress=None):
         self.path, self.client = Path(path), client
+        self.progress = progress
         self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
             self.path.mkdir()
@@ -125,10 +154,29 @@ class AuditRun:
         write_json(self.path / 'state.json', self.state, overwrite=True)
 
     def checked(self, number, name, system, user, validator, *, allow_repair=True, repair_plan=None,
-                retry_with_previous_response=True):
+                retry_with_previous_response=True, recover_validation=None):
         original = user
         required_markers = set()
         project = None
+        recovery_inputs = []
+
+        def recover(step, error, markers, observed=()):
+            if recover_validation is None:
+                return None
+            for candidate, source in reversed(recovery_inputs):
+                current = unwrap_response(candidate)
+                items = current.get('items') if isinstance(current, dict) else None
+                unchanged_warnings = {row for row in observed if row[0] == 'unsupported_statement'
+                                      and _unsupported_statement(items, row[1], row[2]) == row}
+                if not (markers | unchanged_warnings).issubset(_review_markers(candidate)):
+                    continue
+                result = recover_validation(candidate, error)
+                if result is not None:
+                    step.update(publication='reviewed_subset', publication_response_file=source)
+                    self.persist()
+                    return result
+            return None
+
         for attempt in ((1, 2) if allow_repair else (1,)):
             filename = f'{number:02d}-{name}-{attempt}.json'
             step = {'step': name, 'attempt': attempt, 'status': 'started', 'provider_execution': 'unknown',
@@ -137,6 +185,8 @@ class AuditRun:
             self.persist()
             before = len(self.client.calls)
             try:
+                if self.progress is not None:
+                    self.progress(name, attempt)
                 # Model-output/transport failures never enter the protocol repair block below.
                 payload = self.client.complete(system, user, strict_json=True)
             except BaseException as error:
@@ -160,6 +210,11 @@ class AuditRun:
                         step['raw_response_file'] = raw_filename
                 self.state['status'] = step['status']
                 self.persist()
+                can_recover = isinstance(error, ModelOutputError) or (isinstance(error, ModelError) and not calls)
+                if not unknown and can_recover:
+                    result = recover(step, error, required_markers)
+                    if result is not None:
+                        return result
                 raise
             # Save complete model JSON before interpreting, accepting, or repairing it.
             write_json(self.path / filename, payload)
@@ -167,32 +222,54 @@ class AuditRun:
             step.update(status='completed', provider_execution='response_received', validation='pending', finished_at=time.time())
             self.persist()
             applied = payload
+            recovery_markers = required_markers
+            observed_markers = set()
+            if recover_validation is not None and project is not None:
+                recovery_markers = recovery_markers | _review_markers(payload)
             try:
                 if project:
                     applied = project(payload)
                     applied_filename = f'{number:02d}-{name}-{attempt}.applied.json'
                     write_json(self.path / applied_filename, applied)
                     step['applied_response_file'] = applied_filename
-                if not required_markers.issubset(_review_markers(applied)):
+                markers = observed_markers = _review_markers(applied)
+                if recover_validation is not None:
+                    readable = _markers_in(unwrap_response(applied), allow_singleton=False)
+                    recovery_markers = recovery_markers | (markers - readable) | _unbound_field_markers(markers)
+                if not required_markers.issubset(markers):
                     raise ValueError('结构修复不能清除已有 needs_review/partial/unclear 待复核标记')
+                if recover_validation is not None:
+                    recovery_markers = recovery_markers | markers
+                    if recovery_markers <= readable:
+                        recovery_inputs.append((applied, step.get('applied_response_file', filename)))
+                    else:
+                        raise ValueError('复核回复含有无法绑定至实际条目的待复核标记')
                 result = validator(applied)
             except ValueError as error:
                 step['validation'] = 'invalid'
                 step['failure_phase'] = 'validation'
                 step['validation_error'] = str(error)[:600]
                 self.persist()
-                if attempt == 2 or not allow_repair:
+                terminal = attempt == 2 or not allow_repair
+                refusal = None
+                if not terminal:
+                    if retry_with_previous_response:
+                        required_markers.update(_review_markers(payload))
+                    try:
+                        scoped = repair_plan(payload, error) if repair_plan else None
+                    except ValueError as repair_error:
+                        refusal = repair_error
+                        step['repair_skipped'] = str(repair_error)
+                        terminal = True
+                if terminal:
                     write_json(self.path / 'draft.json', {'validation': 'invalid', 'payload': applied})
+                    result = recover(step, error, recovery_markers, observed_markers)
+                    if result is not None:
+                        return result
+                    if refusal is not None:
+                        self.persist()
+                        raise refusal from error
                     raise
-                if retry_with_previous_response:
-                    required_markers.update(_review_markers(payload))
-                try:
-                    scoped = repair_plan(payload, error) if repair_plan else None
-                except ValueError as refusal:
-                    write_json(self.path / 'draft.json', {'validation': 'invalid', 'payload': payload})
-                    step['repair_skipped'] = str(refusal)
-                    self.persist()
-                    raise refusal from error
                 if scoped:
                     system, user, project = scoped
                 elif retry_with_previous_response:

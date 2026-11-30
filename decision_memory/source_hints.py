@@ -33,6 +33,53 @@ WITNESS_SIGNALS = {
     'reason': re.compile(r'因为|由于|原因是|理由是|目的是|为了|避免|以免|\b(?:because|so that|to avoid|to prevent)\b', re.I),
     'boundary': re.compile(BOUNDARY.pattern + r'|\b(?:only|unless|except|provided that|if|until)\b', re.I),
 }
+PROPOSED_NAME = re.compile(r'(?<![A-Za-z0-9_.-])[A-Z][a-z]{2,}(?![A-Za-z0-9_-]|\.[A-Za-z0-9_])')
+PROPOSAL = re.compile(r'若|如果|考虑|建议|备选|暂按|拟用|\b(?:suggest|suggested|propose|proposal|could|might)\b', re.I)
+CITATION_REVIEW_POLICY = {'version': 'source-local-review-v1', 'names': PROPOSED_NAME.pattern,
+                          'proposal_markers': PROPOSAL.pattern, 'name_hints': 8, 'per_name_sources': 3,
+                          'overlap_hints': 4, 'overlap_peers': 3, 'checklists': 8,
+                          'semantic_certification': False}
+COVERAGE_REVIEW_POLICY = {
+    'version': 'stage-coverage-review-v1', 'per_category': 10,
+    'signals': {
+        'conditions': (
+            r'仅当|只有.{1,30}才|必须同时|(?:2xx|状态成功).{0,25}(?:正文|响应体)',
+            r'恰好|等于|相等|严格大于|不晚于',
+            r'不在(?:本轮|本期|此次)|不属于|不覆盖|除外|独立入口|不适用|仅在|只在|例外',
+            r'可(?:选|以|带|保留)|允许|在.{1,25}前提下',
+            r'每(?:条|单|次|批).{0,20}(?:上限|不超过|以内|预算)',
+        ),
+        'revisions': (
+            r'已撤回|撤销|不再|改为|替换(?:原|旧)|已否决|移出本轮',
+            r'试点|灰度|先前|原方案|本轮范围|本次范围|延后|仍按|普通语句.{0,45}单行例外',
+        ),
+        'verification': (
+            r'对照.{0,60}(?:读回|字节|发布)|(?:读回|字节|发布).{0,60}对照',
+            r'本地(?:单测|测试)|合成请求|测试夹具|演练',
+            r'实测|验收覆盖|业务返回|查库|落库结果|读回|未验证|尚未验证',
+        ),
+    },
+}
+COVERAGE_PATTERNS = {category: tuple(re.compile(pattern, re.I) for pattern in signals)
+                     for category, signals in COVERAGE_REVIEW_POLICY['signals'].items()}
+
+
+def coverage_review_hints(sample):
+    """Find possible scope and verification clauses independently of draft citations."""
+    hints = {}
+    for category, patterns in COVERAGE_PATTERNS.items():
+        ranked = []
+        seen = set()
+        for position, (key, source) in enumerate(sample.catalog.items()):
+            if source.document_type not in ('dialogue', 'artifact'):
+                continue
+            matches = tuple(index for index, pattern in enumerate(patterns) if pattern.search(source.text))
+            if not matches or source.text in seen:
+                continue
+            seen.add(source.text)
+            ranked.append((-len(matches), matches[0], source.document_type != 'artifact', position, key))
+        hints[category] = [key for *_, key in sorted(ranked)[:COVERAGE_REVIEW_POLICY['per_category']]]
+    return hints
 
 
 def terms(text):
@@ -85,6 +132,56 @@ def field_witnesses(draft, sample):
                 if len(hints) == WITNESS_POLICY['max_fields']:
                     return hints
     return hints
+
+
+def citation_review_hints(draft, sample):
+    """Locate two review problems without changing the model's draft."""
+    names = {name for item in draft['items'] for field in ('conclusion', 'reason', 'boundary')
+             for name in PROPOSED_NAME.findall(item[field]['text'])}
+    proposed, other = {}, {}
+    if names:
+        speakers = model_speakers(sample)
+        for key, source in sample.catalog.items():
+            role = speakers[key][0]
+            if role == 'agent' and source.document_type == 'dialogue':
+                matching = {name for clause in re.split(r'[。；;！？!?]', source.text) if PROPOSAL.search(clause)
+                            for name in PROPOSED_NAME.findall(clause)}
+                for name in matching & names:
+                    proposed.setdefault(name, []).append(key)
+            elif source.document_type == 'artifact' or (source.document_type == 'dialogue' and role == 'user'):
+                for name in names.intersection(PROPOSED_NAME.findall(source.text)):
+                    other.setdefault(name, []).append(key)
+
+    name_hints, overlap_hints = [], []
+    items = draft['items']
+    source_pairs = [{ref['source_id'] for field in ('conclusion', 'boundary') for ref in item[field]['evidence']}
+                    for item in items]
+    for index, item in enumerate(items, 1):
+        if len(name_hints) < CITATION_REVIEW_POLICY['name_hints']:
+            for field in ('conclusion', 'reason', 'boundary'):
+                quoted = {ref['source_id'] for ref in item[field]['evidence']}
+                for name in sorted(set(PROPOSED_NAME.findall(item[field]['text'])) & proposed.keys()):
+                    mentions = other.get(name, [])
+                    if quoted.isdisjoint(mentions):
+                        cap = CITATION_REVIEW_POLICY['per_name_sources']
+                        name_hints.append({'item_index': index, 'field': field, 'name': name,
+                                           'proposal_source_ids': proposed[name][:cap],
+                                           'other_source_ids': mentions[-cap:]})
+
+        if item.get('kind') != 'fallback' or len(overlap_hints) >= CITATION_REVIEW_POLICY['overlap_hints']:
+            continue
+        own = {ref['source_id'] for ref in item['conclusion']['evidence']}
+        peers = [(i, covered & own) for i, covered in enumerate(source_pairs, 1) if i != index]
+        remaining, selected = set(own), []
+        for peer, overlap in sorted(peers, key=lambda row: (-len(row[1]), row[0])):
+            if overlap < own and remaining.intersection(overlap):
+                remaining -= overlap
+                selected.append(peer)
+            if not remaining or len(selected) == CITATION_REVIEW_POLICY['overlap_peers']:
+                break
+        if not remaining and len(selected) >= 2:
+            overlap_hints.append({'item_index': index, 'peer_item_indexes': selected})
+    return {'proposed_names': name_hints[:CITATION_REVIEW_POLICY['name_hints']], 'fallback_overlap': overlap_hints}
 
 
 def literal_repair_hints(gaps, sample):

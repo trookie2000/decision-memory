@@ -29,6 +29,76 @@ def proposed(source='A00005'):
 
 
 class ContextSourceTests(unittest.TestCase):
+    def test_named_checklist_adds_only_the_reference_from_its_own_adjacent_entry(self):
+        sample = context('## 展示核对\n- [ ] 已按 [display-guard.md](../standards/display-guard.md) §4 逐项检查\n'
+                         '- [ ] 错误日志不得记录姓名。\n- [ ] 另核对会话清理。')
+        raw = proposed('A00003')
+        raw['items'][0]['conclusion']['text'] = '按 display-guard 规范，错误日志不得记录姓名。'
+        result = decode_payload(raw, sample)
+        field = result['items'][0]['conclusion']
+        self.assertEqual([e['source_id'] for e in field['evidence']], ['A00003', 'A00002'])
+        self.assertEqual(field['evidence_reference']['anchor_source_id'], 'A00003')
+        self.assertEqual(field['evidence_reference']['name'], 'display-guard')
+        self.assertIn('程序补充的规范引用', render_result_html(
+            {**result, 'mode': 'grounded', 'sample_id': sample.sample_id, 'metrics': {}}, sample))
+
+    def test_named_checklist_ignores_examples_unrelated_rows_and_similar_names(self):
+        intro = '- [ ] 按 [display-guard.md](../display-guard.md) 核对\n'
+        row = '- [ ] 错误日志不得记录姓名。\n'
+        cases = [(intro + row, 'A00002', 'display-guard-v2'),
+                 (intro + '## 另一节\n' + row, 'A00003', 'display-guard'),
+                 (intro + '\n' + row, 'A00003', 'display-guard'),
+                 (intro + '普通文字\n' + row, 'A00003', 'display-guard'),
+                 ('```md\n' + intro + row + '```', 'A00003', 'display-guard'),
+                 ('<!--\n' + intro + row + '-->', 'A00003', 'display-guard'),
+                 (intro + '  ' + row, 'A00002', 'display-guard'),
+                 (intro.replace('按', '考虑') + row, 'A00002', 'display-guard'),
+                 (intro.replace('../display-guard.md', 'https://example.com/display-guard.md') + row,
+                  'A00002', 'display-guard')]
+        for artifact, source, name in cases:
+            with self.subTest(artifact=artifact, name=name):
+                payload = proposed(source)
+                payload['items'][0]['conclusion']['text'] = name + ' 要求错误日志不得记录姓名。'
+                field = decode_payload(payload, context(artifact))['items'][0]['conclusion']
+                self.assertEqual([e['source_id'] for e in field['evidence']], [source])
+                self.assertNotIn('evidence_reference', field)
+
+    def test_named_checklist_accepts_native_filenames_and_a_stated_review_object(self):
+        for filename, title in (('场馆留痕.md', '《场馆留痕》'), ('display-guard.md', 'display-guard')):
+            with self.subTest(filename=filename):
+                sample = context(f'- [ ] 依照 [{filename}](../standards/{filename}) 核对发版条件。\n'
+                                 '- [ ] 错误日志不得记录姓名。')
+                raw = proposed('A00002')
+                raw['items'][0]['conclusion']['text'] = f'按 {title} 的要求，错误日志不得记录姓名。'
+                field = decode_payload(raw, sample)['items'][0]['conclusion']
+                self.assertEqual([row['source_id'] for row in field['evidence']], ['A00002', 'A00001'])
+
+    def test_named_checklist_proof_replays_and_rejects_a_rehashed_forgery(self):
+        sample = context('## 展示核对\n- [ ] 已按 [display-guard.md](../standards/display-guard.md) 核查\n'
+                         '- [ ] 错误日志不得记录姓名。')
+        raw = proposed('A00003')
+        raw['items'][0]['conclusion']['text'] = '按 display-guard 规范，错误日志不得记录姓名。'
+        final = {**raw, 'review_notes': [], 'field_checks': [
+            {'item_index': 1, 'field': field, 'status': status, 'notes': '按原文核查。'}
+            for field, status in (('conclusion', 'supported'), ('reason', 'unstated'), ('boundary', 'unstated'))]}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with model_server([(200, completion(raw)), (200, completion(final))]) as (url, requests):
+                result = extract_grounded(sample, ModelClient(Config(endpoint=url, model='fixture',
+                    api_key_env='', retries=0)), root / 'run')
+            self.assertEqual(len(requests), 2)
+            self.assertIn('named_checklists', requests[1]['messages'][1]['content'])
+            save_result(root / 'result.json', result, sample=sample)
+            saved = read_json(root / 'result.json')
+            validate_saved(saved, sample)
+            self.assertIn('程序补充的规范引用', render_markdown(saved))
+            for alter in ('name', 'anchor_source_id'):
+                forged = copy.deepcopy(saved)
+                forged['items'][0]['conclusion']['evidence_reference'][alter] = 'different'
+                forged['result_digest'] = result_digest(forged)
+                with self.subTest(alter=alter), self.assertRaises(ValueError):
+                    validate_saved(forged, sample)
+
     def test_only_actual_flow_body_inherits_its_own_header(self):
         mapping = flow_context(context())
         self.assertEqual(mapping['A00005']['header_source_id'], 'A00003')

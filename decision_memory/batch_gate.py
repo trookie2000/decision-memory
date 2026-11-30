@@ -18,7 +18,9 @@ IMPLEMENTATION_FILES += ('grounded.py', 'judge_run.py', 'run_report.py', 'field_
 IMPLEMENTATION_FILES += ('grounded_atoms.py', 'scope_review.py', 'literal_repair.py',
                          'deadline_relation.py', 'focused_review.py')
 IMPLEMENTATION_FILES += ('citation_retrieval.py', 'field_verification.py', 'field_experiment.py')
-IMPLEMENTATION_FILES += ('source_inventory.py',)
+IMPLEMENTATION_FILES += ('source_inventory.py', 'branch_windows.py', 'report_theme.py', 'run_progress.py', 'grounded_publication.py')
+IMPLEMENTATION_FILES += ('stage_review.py',)
+IMPLEMENTATION_FILES += ('evidence_reconcile.py', 'item_eligibility.py')
 
 
 def file_hash(path):

@@ -103,26 +103,43 @@ def requirement_directories(context_markdown):
     return directories
 
 
-def read_annotation(dataset: Path):
-    """Return the two annotation documents from a ZIP or extracted directory."""
-    texts = {}
+def read_annotations(dataset: Path):
+    """Read one annotation pair per directory from a merged or split dataset."""
+    from .sources import MAX_FILE_BYTES, read_text, zip_members
+
+    pairs = {}
+
+    def matching(name):
+        path = PurePosixPath(name)
+        return path if path.name in (KNOWLEDGE_FILE, CONTEXT_FILE) and '__MACOSX' not in path.parts else None
+
     if dataset.is_file():
         with zipfile.ZipFile(dataset) as archive:
-            for name in archive.namelist():
-                if PurePosixPath(name).name in (KNOWLEDGE_FILE, CONTEXT_FILE):
-                    texts[PurePosixPath(name).name] = archive.read(name).decode('utf-8')
+            for name, member in sorted(zip_members(archive).items()):
+                if path := matching(name):
+                    if member.file_size > MAX_FILE_BYTES:
+                        raise ValueError('ZIP 标注超过 2 MB 上限')
+                    pairs.setdefault(path.parent, {})[path.name] = archive.read(member.filename).decode('utf-8')
     else:
-        for path in dataset.rglob('*.md'):
-            if path.name in (KNOWLEDGE_FILE, CONTEXT_FILE):
-                texts[path.name] = path.read_text(encoding='utf-8')
-    if set(texts) != {KNOWLEDGE_FILE, CONTEXT_FILE}:
+        for file in sorted(dataset.rglob('*.md')):
+            if path := matching(file.relative_to(dataset).as_posix()):
+                if not file.resolve().is_relative_to(dataset.resolve()):
+                    raise ValueError('评测标注超出样本目录')
+                pairs.setdefault(path.parent, {})[path.name] = read_text(file)
+    if not pairs or any(set(pair) != {KNOWLEDGE_FILE, CONTEXT_FILE} for pair in pairs.values()):
         raise ValueError('数据集中缺少评测标注文件，无法本地评分')
-    return texts[KNOWLEDGE_FILE], texts[CONTEXT_FILE]
+    return [(pair[KNOWLEDGE_FILE], pair[CONTEXT_FILE]) for pair in pairs.values()]
 
 
-def load_references(dataset: Path) -> dict:
-    """Parse K/H positives and P negatives per requirement directory."""
-    knowledge, context = read_annotation(dataset)
+def read_annotation(dataset: Path):
+    """Return one merged annotation pair for existing callers."""
+    pairs = read_annotations(dataset)
+    if len(pairs) != 1:
+        raise ValueError('存在多份分项标注，须按目录分别解析')
+    return pairs[0]
+
+
+def parse_references(knowledge, context):
     directories = requirement_directories(context)
     references = {directory: {'positives': [], 'negatives': []} for directory in directories.values()}
     sections = requirement_sections(knowledge)
@@ -149,6 +166,17 @@ def load_references(dataset: Path) -> dict:
                     'stages': stage_tags(cells[3], ('需求确认记录',), ('技术设计确认记录',))})
     if not any(value['positives'] for value in references.values()):
         raise ValueError('评测标注中没有解析到正向知识条目')
+    return references
+
+
+def load_references(dataset: Path) -> dict:
+    """Parse K/H positives and P negatives per requirement directory."""
+    references = {}
+    for knowledge, context in read_annotations(dataset):
+        parsed = parse_references(knowledge, context)
+        if references.keys() & parsed.keys():
+            raise ValueError('同一需求出现在多份标注中')
+        references.update(parsed)
     return references
 
 
@@ -306,11 +334,51 @@ def metrics(judgments, sample_size=10, seed=7):
     }
 
 
+def _load_run_predictions(directory, report):
+    from .storage import read_json
+    records = report['records']
+    if (report.get('schema_version') != 1 or report.get('input_scope') not in ('stage', 'requirement')
+            or not isinstance(records, list) or not records):
+        raise ValueError('运行报告的结构或输入范围无效')
+    if any(not isinstance(row, dict) or row.get('status') not in ('success', 'published_with_review') for row in records):
+        raise ValueError('评分需要全部完成的 run 目录，请先核对 report.json')
+    pending = sum(row['status'] == 'published_with_review' for row in records)
+    status = 'completed_with_review' if pending else 'completed'
+    if (report.get('status') != status or report.get('succeeded') != len(records) - pending
+            or report.get('failed') != 0 or report.get('review_pending', 0) != pending
+            or report.get('published', 0 if pending else len(records)) != len(records)):
+        raise ValueError('评分需要全部完成的 run 目录，请先核对 report.json')
+
+    predictions = []
+    for index, row in enumerate(records, 1):
+        path = directory / 'samples' / f'{index:03d}' / 'result.json'
+        if not path.is_file():
+            raise ValueError(f'运行报告中的样本缺少答卷：samples/{index:03d}/result.json')
+        value = read_json(path)
+        reviewed = False
+        if isinstance(value, dict):
+            eligibility = value.get('item_eligibility')
+            reviewed = (bool({'publication_review', 'baseline_publication_review', 'reconcile_fallback'} & value.keys())
+                        or (isinstance(eligibility, dict) and bool(eligibility.get('held') or eligibility.get('fallback_reason'))))
+        if (not isinstance(value, dict) or not isinstance(value.get('items'), list)
+                or any(not row.get(key) or row[key] != value.get(key)
+                       for key in ('sample_id', 'input_fingerprint', 'result_digest'))
+                or reviewed != (row['status'] == 'published_with_review')):
+            raise ValueError(f'运行报告与答卷的身份或摘要不一致：samples/{index:03d}/result.json')
+        predictions.append(value)
+    return predictions
+
+
 def load_predictions(directory: Path):
     from .storage import read_json
+    report_path = directory / 'report.json'
+    report = read_json(report_path) if report_path.is_file() else None
+    if isinstance(report, dict) and 'input_scope' in report and 'records' in report:
+        return _load_run_predictions(directory, report)
+
     predictions = []
     for path in sorted(directory.glob('*.json')):
-        value = read_json(path)
+        value = report if path == report_path else read_json(path)
         if isinstance(value, dict) and isinstance(value.get('items'), list) and value.get('sample_id'):
             predictions.append(value)
     if not predictions:
